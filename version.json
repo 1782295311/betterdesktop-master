@@ -1,8 +1,8 @@
 {
   "product": "BetterDesktop",
   "version": "1.4.0",
-  "build": "1.4.0.0",
-  "informational": "1.4.0+8641673e4e834f52cf1328abd702ebe9ed2bcfe3",
+  "build": "2026.11.23.0348",
+  "informational": "1.4.0-2026.11.23.0348",
   "channel": "stable",
-  "publishedAt": "2026-10-08T12:10:02Z"
+  "publishedAt": "2026-12-03T11:13:05Z"
 }

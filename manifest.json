@@ -1,37 +1,42 @@
 {
   "product": "BetterDesktop",
   "version": "1.4.0",
-  "build": "2026.10.08.1241",
+  "build": "2026.11.23.0348",
   "channel": "stable",
-  "publishedAt": "2026-10-08T12:41:42Z",
+  "publishedAt": "2026-12-03T11:13:05Z",
   "minHost": "1.4.0",
-  "notes": "capability fetch tree (on-demand source for BetterDesktop.Updater --fetch)",
-  "fileCount": 12,
+  "notes": "capability fetch tree (on-demand source for BetterDesktop.Updater --fetch). 与 v4 模块载荷同名同路径：6 个可选模块 exe 平铺在安装根 + engines/ocr 资产树。size/sha256 取自分发仓库的 blob（LF），.txt 不要照抄 Windows 工作区大小。",
+  "fileCount": 13,
   "files": [
     {
-      "path": "betterdesktop-capture.exe",
-      "size": 5367808,
-      "sha256": "0e6ec8ace29413c432cc68f81065918009a7110d1acccd8084948979d2bcc6ab"
+      "path": "截图工具.exe",
+      "size": 5257728,
+      "sha256": "efa2511609cedb27723c707b490fa08626d345461f0a24e78ed4d49e91b8cc1c"
     },
     {
-      "path": "betterdesktop-ocr-engine.exe",
-      "size": 1336832,
-      "sha256": "b3915a2dd229e50ca218afbb7f853ec0eaa31f68b376fca96ba0ffd75a1f9112"
+      "path": "文字识别引擎.exe",
+      "size": 1215488,
+      "sha256": "e697c35523150f05c05a5e3cdddca1952057762b2dcf0ed005894067cc544208"
     },
     {
-      "path": "betterdesktop-translate-engine.exe",
-      "size": 504320,
-      "sha256": "7c68a0520363f8a3c31b41a44944f1fd10690b3ec7faf16363fd0c27067fa28a"
+      "path": "翻译引擎.exe",
+      "size": 465920,
+      "sha256": "49b5d5be0561ced25439bf18ba648c60a66e417c2f039929b23d9f1a4a97f165"
+    },
+    {
+      "path": "BetterDesktop.Disk.Engine.exe",
+      "size": 586752,
+      "sha256": "ef1126973818bf2fa8084e7f28ef1bef4ca503d5ed92072397ed09eabf932721"
     },
     {
       "path": "BetterDesktop.Clipboard.Engine.exe",
-      "size": 3662336,
-      "sha256": "6872519c7c623f576a63e6b4a797adac7161c518f11bb53e509937d17e76a444"
+      "size": 3711488,
+      "sha256": "2ee2d4d4484a4cc5af2c011d8e0b5c46f9ea0fce946c32f732917549a57dd2f1"
     },
     {
       "path": "BetterDesktop.Index.Engine.exe",
-      "size": 7032832,
-      "sha256": "427eecc4090f9342b647facdf299c73fc309d0a906951f9ca92451f33dcfef40"
+      "size": 6413312,
+      "sha256": "b1ae1e4b647c87cec8b2f0859d956922525702e6c87b6fd7e4a4880047d06be7"
     },
     {
       "path": "engines/ocr/models/PP-OCRv6_small_det_onnx/inference.onnx",
@@ -55,13 +60,13 @@
     },
     {
       "path": "engines/ocr/models/rec_char_dict_small.txt",
-      "size": 93672,
-      "sha256": "5409c9cbff06f37526e4e77f4101ef20af892bb1fa311e08ab57624533a0aa01"
+      "size": 74960,
+      "sha256": "c5d4e0d0548de0613739239c4f11d44b8c879709163ed9ea3c51b8c5e472e378"
     },
     {
       "path": "engines/ocr/models/rec_char_dict_tiny.txt",
-      "size": 35094,
-      "sha256": "2411f99561edd431822403aebb37ee771c00c2ec35b592f59b55d1ea1b94b7bd"
+      "size": 27916,
+      "sha256": "387e5e57b0aa02a16c870a1f52d652f42bb73fed2b0684a2d7a8f812c0e02f39"
     },
     {
       "path": "engines/ocr/onnxruntime.dll",

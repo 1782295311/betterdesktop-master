@@ -59,37 +59,18 @@ $classicClsid = '{7B2E9C41-3D58-4F0A-9E6B-1A4C8D2F5E71}'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $startupApprovedKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
 
-# Files that MUST exist in the source folder (mirrors publish.ps1 $required; keep in sync).
-$required = @(
-    # 2026-09-18 launcher: the single entry point users double-click.
-    'BetterDesktop.exe',
-    # 2026-09-20 Rust core: the single resident process (tray icon / hotkeys / control pipe /
-    # supervision). Keep in sync with publish.ps1 $required - the verify-system-integration gate
-    # compares the two lists verbatim, so a half package cannot be installed.
-    'betterdesktop-core.exe',
-    # core's tray icon (<exeDir>\BetterDesktop.ico, core/src/tray.rs).
-    'BetterDesktop.ico',
-    'BetterDesktop.Host.exe',
-    'BetterDesktop.Cli.exe',
-    'BetterDesktop.DesktopControl.exe',
-    'BetterDesktop.Settings.exe',
-    # 2026-09-28: 'BetterDesktop.Tray.exe' removed - the C# tray was retired when core took the
-    # notification area over, nothing builds it any more, so this line made EVERY install of a
-    # complete package fail with "source folder is incomplete, missing BetterDesktop.Tray.exe".
-    # The two feature hosts core supervises replace it (located by exe name in this same folder).
-    'BetterDesktop.Clipboard.Panel.exe',
-    'BetterDesktop.LiveTranslate.exe',
-    'BetterDesktop.Updater.exe',
-    'BetterDesktop.Recovery.exe',
-    'convert-engine.exe',
-    'cordis.yml',
-    'native\BetterDesktopShellMenu.dll',
-    # 2026-09-28: the completeness manifest the launcher reads at startup. Without it the installed
-    # product cannot tell a missing component from a healthy one (and pack-installer cannot even
-    # recognise a publish payload). Not compared against publish.ps1 by the gate (it matches
-    # .exe/.yml/.dll only), but it is a required file all the same.
-    'required-files.json'
-)
+# 2026-11-14: the clipboard panel is now the Rust eframe host. Its exe name is NON-ASCII (the cargo
+# package name) and cannot be a raw string literal in this ASCII-only .ps1 (ANSI parse), so it is
+# decoded from its UTF-8 bytes. The C# BetterDesktop.Clipboard.Panel.exe is gone from the payload.
+# (the .exe payload name; the bare process name is the same string minus ".exe")
+$rustPanelExe = [Text.Encoding]::UTF8.GetString([byte[]](229,137,170,232,180,180,230,157,191,233,157,162,230,157,191,46,101,120,101))
+$rustPanelProc = $rustPanelExe.Substring(0, $rustPanelExe.Length - 4)
+
+# 2026-11-23: the source-folder completeness list is no longer duplicated here. required-files.json
+# is the single source of truth (the launcher and verify-installer-payload read the same file), so
+# this installer cannot drift when a new component joins the payload. Only stage=main files are
+# checked: optional engines live in stage=modules and must not fail an install where the user
+# deselected them.
 
 function Step([string]$message) { Write-Host "[install] $message" -ForegroundColor Cyan }
 function Warn([string]$message) { Write-Host "[install][warn] $message" -ForegroundColor Yellow }
@@ -119,8 +100,24 @@ function Invoke-Tool([string]$exe, [string[]]$arguments, [switch]$Capture) {
 }
 
 function Get-MissingRequired([string]$dir) {
+    $manifest = Join-Path $dir 'required-files.json'
+    if (-not (Test-Path $manifest)) {
+        # The manifest is the contract, so its absence is itself the first missing file. Returning
+        # only this sentinel keeps the failure readable instead of listing every file as missing.
+        return @('required-files.json')
+    }
+    try {
+        $json = Get-Content $manifest -Raw | ConvertFrom-Json
+    }
+    catch {
+        return @("required-files.json (unreadable: $($_.Exception.Message))")
+    }
+
+    $mainFiles = @($json.files | Where-Object { $_.stage -eq 'main' } | ForEach-Object { [string]$_.path })
+    if ($mainFiles.Count -eq 0) { return @('required-files.json (no stage=main entries)') }
+
     $missing = @()
-    foreach ($file in $required) {
+    foreach ($file in $mainFiles) {
         if (-not (Test-Path (Join-Path $dir $file))) { $missing += $file }
     }
     return $missing
@@ -133,7 +130,7 @@ function Resolve-Source {
     }
 
     $distRoot = Join-Path $repoRoot 'dist'
-    if (-not (Test-Path $distRoot)) { Fail 'no dist folder; run scripts\publish.ps1 first (or pass -Source)' }
+    if (-not (Test-Path $distRoot)) { Fail 'no dist folder; run build\scripts\publish.ps1 first (or pass -Source)' }
 
     # Newest COMPLETE release, not just newest: an interrupted publish leaves a half folder behind
     # (real incident 2026-09-17: dist\BetterDesktop-2026.09.17.1354 had Host+Agent only and was
@@ -150,7 +147,7 @@ function Resolve-Source {
         $incomplete += $candidate.Name
     }
 
-    Fail ('no complete release in dist (incomplete: ' + ($incomplete -join ', ') + '); run scripts\publish.ps1 or pass -Source')
+    Fail ('no complete release in dist (incomplete: ' + ($incomplete -join ', ') + '); run build\scripts\publish.ps1 or pass -Source')
 }
 
 function Get-RunningOrNull([string]$name) {
@@ -172,18 +169,17 @@ function Test-SafeDeletePath {
     return $false
 }
 
-# Process names to stop before touching files. Authority = runtime/core/components.json ("exe"
-# fields) plus the core/cargo crate names. Two drifts fixed here (2026-09-30 audit):
-#   - 'BetterDesktop.Capture' has not existed since capture became a Rust crate (2026-09-27);
-#     the real name is 'betterdesktop-capture', so that entry never matched anything.
-#   - LiveTranslate and the three engines were missing, so a running one kept its DLLs mapped
-#     and the folder copy/delete failed later - the exact trap the comment above describes.
-$componentNames = @('BetterDesktop.Watchdog', 'BetterDesktop.Tray', 'BetterDesktop.Host',
-                    'BetterDesktop.DesktopControl', 'BetterDesktop.Clipboard.Panel',
+$componentNames = @(
+                    # 2026-11-23: core is the lifecycle owner and maps betterdesktop-core.exe;
+                    # leaving it out made a same-version repair copy fail with a locked exe.
+                    'betterdesktop-core',
+                    'BetterDesktop.Watchdog', 'BetterDesktop.Tray', 'BetterDesktop.Host',
+                    'BetterDesktop.DesktopControl',
                     'BetterDesktop.Clipboard.Engine', 'BetterDesktop.Index.Engine',
-                    'betterdesktop-capture', 'betterdesktop-core', 'betterdesktop-ocr-engine',
-                    'betterdesktop-translate-engine', 'convert-engine',
-                    'BetterDesktop.LiveTranslate', 'BetterDesktop.Settings')
+                    'BetterDesktop.Capture', 'BetterDesktop.Settings',
+                    # 2026-11-14: the Rust clipboard panel process name is NON-ASCII (the cargo
+                    # package name); added by DECODED reference so this ASCII-only script can list it.
+                    $rustPanelProc)
 
 # A fixed sleep is not enough: a component that is still shutting down keeps its DLLs mapped,
 # which makes the folder copy/delete fail later (same trap as the uninstaller).
@@ -221,19 +217,19 @@ if ($missing.Count -gt 0) {
     Fail ('source folder is incomplete, missing: ' + ($missing -join ', '))
 }
 
-$hostExe = Join-Path $src 'BetterDesktop.Host.exe'
-$fileVersion = (Get-Item $hostExe).VersionInfo.FileVersion
+$versionExe = Join-Path $src 'BetterDesktop.exe'
+$fileVersion = (Get-Item $versionExe).VersionInfo.FileVersion
 # $fileVersion becomes a path segment below ($target = Join-Path $installBase $fileVersion) and that target
 # is later recursively deleted, so it must never be trusted blindly: an exe advertising "..\.." as its
 # version would make the installer delete directories above the install base.
 if ($fileVersion -notmatch '^[0-9]+(\.[0-9]+){1,3}$') {
     if (-not [string]::IsNullOrWhiteSpace($fileVersion)) {
-        Warn "host exe reports an unusable FileVersion ('$fileVersion'); falling back to a timestamp"
+        Warn "launcher exe reports an unusable FileVersion ('$fileVersion'); falling back to a timestamp"
     }
     $fileVersion = (Get-Date).ToUniversalTime().ToString('yyyy.MM.dd.HHmm')
 }
-$prodVersion = '1.4.0'
-$informational = (Get-Item $hostExe).VersionInfo.ProductVersion
+$prodVersion = '1.3.0'
+$informational = (Get-Item $versionExe).VersionInfo.ProductVersion
 if ($informational -match '^([0-9]+\.[0-9]+\.[0-9]+)') { $prodVersion = $Matches[1] }
 
 $installBase = if ([string]::IsNullOrWhiteSpace($InstallBase)) {
@@ -481,13 +477,13 @@ elseif ($task.ExitCode -ne 0) {
     Warn "core ensure task NOT registered (CLI exit $($task.ExitCode)); core will register it on first start"
 }
 else {
-    Step 'core ensure task ready (every 5 minutes, current user, no wake)'
+    Step 'core ensure task ready (every minute, current user, no wake)'
 }
 
 if ($NoAutostart) {
     # 2026-09-28: -NoAutostart used to delete ONLY 'BetterDesktop.Tray'. That value name is legacy
     # (S4-4 retired the C# tray); the entry step 5 actually registers is 'BetterDesktop.Core'
-    # (runtime/core/src/autostart.rs::VALUE_NAME, cross-process contract). So the switch silently
+    # (主程序/内核/core/src/autostart.rs::VALUE_NAME, cross-process contract). So the switch silently
     # did nothing: the user asked for no autostart and still got a boot-time core.
     # Delete the live name plus the legacy ones (a previous install may have left them behind).
     foreach ($valueName in @('BetterDesktop.Core', 'BetterDesktop.Tray', 'BetterDesktop.Watchdog')) {

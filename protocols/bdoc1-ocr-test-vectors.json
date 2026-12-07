@@ -1,0 +1,290 @@
+{
+  "schema": 1,
+  "protocol": "BDOC1",
+  "note": "OCR 引擎 IPC 的**唯一契约**。服务端（runtime/ocr-engine）与三个客户端（shell-ocr-ipc、runtime/capture/src/ppocr.rs、engines/convert-engine/src/ocr_ipc.rs）都必须读本文件跑同一批用例 —— 目的是消灭『各侧各自猜响应形状、各自单测都绿、真机对不上』这一失败模式。**改协议必须先改本文件**，各侧实现随后跟上（否则各侧单测会同时红）。",
+
+  "transport": {
+    "pipeName": "BetterDesktop.Ocr.Engine",
+    "pipeFullName": "\\\\.\\pipe\\BetterDesktop.Ocr.Engine",
+    "magic": "BDOC1|",
+    "transmissionMode": "message",
+    "framing": "一条消息 = 一帧；帧 = magic + 单行紧凑 JSON + LF。响应帧服务端不带 magic，客户端**必须宽容**（有前缀就剥，没有就当纯 JSON）。",
+    "encoding": "utf-8",
+    "encodingNote": "全程 UTF-8，禁止依赖任何一侧的系统 ANSI 码页。反例实证：实验树 ocr_server.py 用 print(ensure_ascii=False) 写 Windows GBK 管道，中文乱码、遇 • 抛 UnicodeEncodeError。",
+    "maxInstances": 4,
+    "pipeInBufferBytes": 65536,
+    "pipeInBufferNote": "服务端管道**入站**缓冲 = 一条请求消息的实际可交付上限。OCR/warm 请求只带图片路径与档位，正常远小于此；超过它的请求会在客户端 WriteFile 处整条失败（消息模式不拆消息），客户端必须给出可读错误而不是静默重试。",
+    "pipeOutBufferBytes": 4194304,
+    "pipeOutBufferNote": "服务端管道**出站**缓冲，与 limits.maxOutboundFrameBytes 同一个数。消息模式下一条消息必须一次写完：缓冲小于消息时 WriteFile 整条失败，客户端只看到『连接断开』而不是『结果太大』。服务端响应超过它时必须改发 ERR_INTERNAL，绝不写半条。",
+    "firstFrameTimeoutMs": 5000,
+    "firstFrameTimeoutWhy": "首帧无限等待曾被 4 个误连耗尽连接槽 → 引擎『看着活着』实际不可用。此上限是槽位耗尽的防线，不得移除。",
+    "caseSensitivity": "magic 与 method 名大小写敏感。"
+  },
+
+  "protocolVersion": 1,
+  "handshake": {
+    "note": "协议版本只经 ping 协商；ping 是任何真实识别前必须成功一次的往返。",
+    "rule": [
+      "客户端调用 ping 后**必须**校验 result.engine == \"ocr\" 且 result.v == protocolVersion。",
+      "engine 不符 ⇒ 连到了别的引擎（管道路径被占/扫描器），必须拒绝并给出可读原因，**不得**继续发识别请求。",
+      "v 不符 ⇒ 协议版本不匹配，客户端必须按『不兼容』处理并如实报错，**不得**猜字段继续。",
+      "服务端**不得**因为客户端未校验而改变行为；校验责任在客户端（服务端只如实自述版本）。"
+    ]
+  },
+
+  "limits": {
+    "maxInboundFrameBytes": 33554432,
+    "maxInboundFrameNote": "服务端单条入站消息硬上限（32 MiB）。OCR 请求只带图片路径，正常远小于此；该上限是『超大帧吃光内存』的防线。",
+    "maxOutboundFrameBytes": 4194304,
+    "maxOutboundFrameNote": "服务端单条响应上限（4 MiB），同时是**每个客户端的最小读缓冲**契约与**服务端出站管道缓冲**。消息模式下一条消息必须一次写完：服务端结果超过它时必须改发 ERR_INTERNAL + 可读消息（且不含识别文本），**不得**写半条；客户端读缓冲小于它 ⇒ 巨型响应会被静默截断或误报『对端关闭』。行级 JSON 实测几十 KB，4 MiB 留足余量。",
+    "maxPixels": 50000000,
+    "maxPixelsNote": "服务端解码后像素上限；超限以 ERR_INTERNAL 拒绝（不是返回空结果）。",
+    "maxDecodeFailure": "图片不存在 / 解码失败 / 尺寸 0 / 超像素上限一律 ERR_INTERNAL + 可读消息，禁止返回 ok:true 空 results 冒充『图上没字』。"
+  },
+
+  "methods": [
+    {
+      "name": "ping",
+      "purpose": "存活探测 + 协议协商（轻量：不加载模型）",
+      "params": null,
+      "result": { "v": "protocolVersion（整数）", "engine": "\"ocr\"（固定串，用于识别对端引擎身份）", "version": "引擎 Cargo 版本串" },
+      "errors": []
+    },
+    {
+      "name": "status",
+      "purpose": "引擎自述（诊断与降级判据）",
+      "params": null,
+      "resultShape": "unconditional",
+      "resultShapeNote": "无论引擎是否已初始化，status 都必须返回**同一组键**；缺键或换形状会让 C# / Rust 两侧解析器各自退化成默认值（已发生过的 bug：未初始化时只有 {ready:false, reason}，客户端读不到原因，报『不可用』却说不出为什么）。",
+      "result": {
+        "ready": "bool —— ort 可用且引擎已初始化",
+        "v": "protocolVersion（整数，与 ping 同源）",
+        "version": "引擎 Cargo 版本串",
+        "idleSecs": "int —— 距最后一次入站请求的秒数（空闲自退判据）",
+        "ort.available": "bool",
+        "ort.version": "string|null",
+        "ort.dllPath": "string|null —— 实际加载的 dll（区分随包版与系统版）",
+        "ort.ep": "string|null —— 实际执行提供器（dml+cpu | cpu）",
+        "ort.error": "string|null —— 不可用的可读原因（ready=false 时**必须**非空）",
+        "modelsDir": "string",
+        "availableSpecs": "string[] —— tiny|small|medium 的子集",
+        "loaded": "null 或 {spec, classes, dictLen, loadMs}",
+        "lastWarmMs": "int",
+        "lastOcrMs": "int"
+      },
+      "errors": []
+    },
+    {
+      "name": "warm",
+      "purpose": "预热（提前加载指定档位，把冷启动从识别请求里挪出来）",
+      "params": { "spec": "string，可选；tiny|small|medium；缺省 = tiny" },
+      "result": { "spec": "string", "ep": "string", "loadMs": "int", "warmMs": "int", "classes": "int", "dictLen": "int" },
+      "errors": ["ERR_INVALID_PARAMS（未知 spec）", "ERR_INTERNAL（加载失败）"]
+    },
+    {
+      "name": "ocr",
+      "purpose": "识别一张本地图片",
+      "params": {
+        "image": "string，**必填** —— 本地图片绝对路径（服务端自己解码；禁止传字节或 data URI）",
+        "spec": "string，可选；tiny|small|medium；缺省 = tiny。'auto'/空串不是合法值，由调用方负责翻译成缺省（值域真相在设置侧，服务端不复制键表）"
+      },
+      "paramsAbsentNote": "image 缺失或不是字符串 ⇒ ERR_INVALID_PARAMS（不得当作『空路径』去试）。",
+      "result": {
+        "ok": "true（恒真：失败走 JSON-RPC error，不走 ok:false）",
+        "results": "Line[]，见 coordinates 段；**图上没字时为空数组**",
+        "engine.spec": "string —— 实际使用的档位",
+        "engine.ep": "string —— 实际执行提供器",
+        "engine.ms": "int —— 本次推理耗时（不含模型加载）"
+      },
+      "errors": ["ERR_INVALID_PARAMS（缺 image / 未知 spec）", "ERR_INTERNAL（解码失败、推理失败、超限）"],
+      "concurrency": "服务端整段串行（RUN_LOCK）：同一时刻只有一个 ocr 在跑；排队不是错误，但客户端超时必须覆盖排队时间。"
+    },
+    {
+      "name": "shutdown",
+      "purpose": "请求引擎自退（由 core 的组件生命周期使用；壳侧一般不该调）",
+      "params": null,
+      "result": { "ok": "true" },
+      "errors": ["ERR_INTERNAL（未能送达消息循环）"]
+    }
+  ],
+
+  "coordinates": {
+    "space": "original-image-pixels",
+    "rule": "box 的坐标**一律是原图像素坐标**：服务端检测阶段会下采样，随后必须乘回 scale 映射回原图（geo.rs 的 scale_x/scale_y）。客户端**不得**再做任何缩放。",
+    "noScaleFactorNeeded": "因此响应**不提供**缩放因子。若将来改为可缩放，必须升 protocolVersion，不得悄悄改语义。",
+    "shape": "box = [[x,y] × 4]，四角顺序固定为 左上 → 右上 → 右下 → 左下",
+    "aabb": "行框是轴对齐外接矩形：客户端按四角取 min/max 归约成 {left,top,right,bottom} 即可；对旋转框这也退化为外接矩形，不假装精确。",
+    "malformed": "box 缺失 / 不是数组 / 点数 < 4 ⇒ **丢弃这一行**（不猜坐标，也不保留一个 0,0,0,0 的假框）。"
+  },
+
+  "lineRules": {
+    "text": "string —— 缺失或不是字符串 ⇒ 丢弃这一行。",
+    "score": "number —— 缺失或非数值 ⇒ 0（含义是『无置信度』，UI 据此做低置信标记；不是『置信度为零』的断言）。",
+    "blank": "text 为空串或全空白 ⇒ **丢弃这一行**（各侧曾不一致：有的保留空行、有的丢弃；空行会让行数统计与块序号都失真）。",
+    "order": "results 数组顺序即服务端输出顺序，客户端**不得**重排后再返回给消费方（消费方按序展示）。",
+    "allDropped": "results 非空但全部被丢弃 ⇒ 合法的空结果（等价于『图上没字』），不得报错。",
+    "missingResults": "result 缺 results 键 / 不是对象 / results 不是数组 ⇒ **协议违规，必须报错**（不得退化成空数组 —— 那会把『响应畸形』冒充成『图上没字』）。"
+  },
+
+  "errorCodes": {
+    "-32700": "ERR_PARSE —— 帧不是合法 JSON（含超过 serde_json 默认递归上限 128 的深嵌套）",
+    "-32600": "ERR_INVALID_REQUEST —— jsonrpc != \"2.0\" / method 不是字符串 / id 类型非法（只接受 string|number|null|缺失）",
+    "-32601": "ERR_METHOD_NOT_FOUND —— 未知方法",
+    "-32602": "ERR_INVALID_PARAMS —— 参数缺失或值域非法",
+    "-32603": "ERR_INTERNAL —— 引擎内部失败，message 必须可读且不含识别文本"
+  },
+  "notificationRule": "id 缺失 = 通知：服务端照常派发但**不回响应**。客户端禁止对通知等待回包（会读超时）。",
+
+  "privacy": {
+    "rule": "识别文本**绝不进任何一侧的日志**。诊断只允许记行数、耗时、档位、ep、错误码与错误消息。",
+    "why": "OCR 的输入是用户屏幕内容（可能含令牌、身份证、聊天记录），日志的读者不是用户。"
+  },
+
+  "implementations": {
+    "server": "runtime/ocr-engine/src/{ipc.rs,engine.rs}",
+    "clients": [
+      "shell/shell-ocr-ipc/{OcrIpcProtocol.cs,OcrIpcClient.cs,OcrIpcModels.cs}（C#，唯一 C# 客户端）",
+      "runtime/capture/src/ppocr.rs（Rust，截图 exe）",
+      "engines/convert-engine/src/ocr_ipc.rs（Rust，格式转换引擎）"
+    ],
+    "singleSourceRule": "magic / 管道名 / 协议版本 / 上下行上限只允许在**各侧一个常量文件**里出现，且必须与本文件一致（由 verify-protocol-contract 机检）。方法名与错误码同样机检。"
+  },
+
+  "cases": [
+    {
+      "name": "single_line_axis_aligned",
+      "kind": "response",
+      "input": { "ok": true, "results": [ { "text": "你好世界", "score": 0.93, "box": [[10, 20], [110, 20], [110, 45], [10, 45]] } ], "engine": { "spec": "tiny", "ep": "dml+cpu", "ms": 41 } },
+      "expect": { "lines": [ { "text": "你好世界", "score": 0.93, "left": 10, "top": 20, "right": 110, "bottom": 45 } ], "engine": { "spec": "tiny", "ep": "dml+cpu", "ms": 41 } }
+    },
+    {
+      "name": "empty_results_means_no_text_on_image",
+      "kind": "response",
+      "input": { "ok": true, "results": [], "engine": { "spec": "tiny", "ep": "cpu", "ms": 7 } },
+      "expect": { "lines": [], "engine": { "spec": "tiny", "ep": "cpu", "ms": 7 } }
+    },
+    {
+      "name": "rotated_box_reduces_to_aabb",
+      "kind": "response",
+      "note": "四角非轴对齐时取外接矩形；顺序仍是左上起顺时针。",
+      "input": { "ok": true, "results": [ { "text": "AB", "score": 0.5, "box": [[10, 30], [50, 10], [60, 25], [20, 45]] } ], "engine": { "spec": "tiny", "ep": "cpu", "ms": 3 } },
+      "expect": { "lines": [ { "text": "AB", "score": 0.5, "left": 10, "top": 10, "right": 60, "bottom": 45 } ] }
+    },
+    {
+      "name": "negative_origin_coordinates_survive",
+      "kind": "response",
+      "note": "裁剪图/多屏负坐标不是错误：min/max 归约必须原样保留负值。",
+      "input": { "ok": true, "results": [ { "text": "x", "score": 0.2, "box": [[-8, -3], [12, -3], [12, 9], [-8, 9]] } ] },
+      "expect": { "lines": [ { "text": "x", "score": 0.2, "left": -8, "top": -3, "right": 12, "bottom": 9 } ] }
+    },
+    {
+      "name": "missing_score_defaults_to_zero",
+      "kind": "response",
+      "input": { "ok": true, "results": [ { "text": "noScore", "box": [[0, 0], [5, 0], [5, 5], [0, 5]] } ] },
+      "expect": { "lines": [ { "text": "noScore", "score": 0, "left": 0, "top": 0, "right": 5, "bottom": 5 } ] }
+    },
+    {
+      "name": "blank_text_line_is_dropped",
+      "kind": "response",
+      "note": "空串与全空白都丢弃；保留的那条顺序位置不变（丢弃不重排）。",
+      "input": { "ok": true, "results": [ { "text": "", "score": 0.99, "box": [[0, 0], [5, 0], [5, 5], [0, 5]] }, { "text": "   ", "score": 0.99, "box": [[0, 0], [5, 0], [5, 5], [0, 5]] }, { "text": "kept", "score": 0.4, "box": [[1, 2], [9, 2], [9, 8], [1, 8]] } ] },
+      "expect": { "lines": [ { "text": "kept", "score": 0.4, "left": 1, "top": 2, "right": 9, "bottom": 8 } ] }
+    },
+    {
+      "name": "malformed_box_drops_only_that_line",
+      "kind": "response",
+      "note": "点数不足的行被丢弃，但**不得**留下一个 0,0,0,0 的假框；同批其余行照常解析。",
+      "input": { "ok": true, "results": [ { "text": "bad", "score": 0.9, "box": [[1, 2], [3, 4]] }, { "text": "good", "score": 0.9, "box": [[7, 8], [20, 8], [20, 30], [7, 30]] } ] },
+      "expect": { "lines": [ { "text": "good", "score": 0.9, "left": 7, "top": 8, "right": 20, "bottom": 30 } ] }
+    },
+    {
+      "name": "non_object_item_is_dropped",
+      "kind": "response",
+      "input": { "ok": true, "results": [ "not-an-object", { "text": "ok", "score": 0.1, "box": [[0, 0], [4, 0], [4, 4], [0, 4]] } ] },
+      "expect": { "lines": [ { "text": "ok", "score": 0.1, "left": 0, "top": 0, "right": 4, "bottom": 4 } ] }
+    },
+    {
+      "name": "missing_text_field_drops_line",
+      "kind": "response",
+      "input": { "ok": true, "results": [ { "score": 0.9, "box": [[0, 0], [4, 0], [4, 4], [0, 4]] } ] },
+      "expect": { "lines": [] }
+    },
+    {
+      "name": "absent_results_is_protocol_violation",
+      "kind": "response",
+      "input": { "ok": true, "engine": { "spec": "tiny", "ep": "cpu", "ms": 1 } },
+      "expect": { "error": "missing-results" }
+    },
+    {
+      "name": "results_not_an_array_is_protocol_violation",
+      "kind": "response",
+      "input": { "ok": true, "results": { "text": "wrapped" } },
+      "expect": { "error": "missing-results" }
+    },
+    {
+      "name": "result_not_an_object_is_protocol_violation",
+      "kind": "response",
+      "input": [ { "text": "bare-array", "score": 0.5, "box": [[0, 0], [1, 0], [1, 1], [0, 1]] } ],
+      "expect": { "error": "missing-results" }
+    },
+    {
+      "name": "engine_block_absent_is_not_an_error",
+      "kind": "response",
+      "note": "engine 是诊断附加信息，缺失不影响识别结果本身；各侧不得因为拿不到 ep 就判失败。",
+      "input": { "ok": true, "results": [ { "text": "t", "score": 0.7, "box": [[2, 3], [8, 3], [8, 9], [2, 9]] } ] },
+      "expect": { "lines": [ { "text": "t", "score": 0.7, "left": 2, "top": 3, "right": 8, "bottom": 9 } ] }
+    },
+    {
+      "name": "ping_handshake_ok",
+      "kind": "handshake",
+      "input": { "v": 1, "engine": "ocr", "version": "0.1.0" },
+      "expect": { "accept": true }
+    },
+    {
+      "name": "ping_from_wrong_engine_rejected",
+      "kind": "handshake",
+      "note": "管道路径被别的引擎占用（或扫描器）时必须当场拒绝，不得继续发识别请求。",
+      "input": { "v": 1, "engine": "index", "version": "9.9.9" },
+      "expect": { "accept": false, "error": "engine-mismatch" }
+    },
+    {
+      "name": "ping_version_mismatch_rejected",
+      "kind": "handshake",
+      "input": { "v": 2, "engine": "ocr", "version": "0.1.0" },
+      "expect": { "accept": false, "error": "version-mismatch" }
+    },
+    {
+      "name": "ping_without_version_fields_rejected",
+      "kind": "handshake",
+      "note": "字段缺失不能当『老版本引擎』宽容通过：那正是协议悄悄漂移的通道。",
+      "input": { "engine": "ocr" },
+      "expect": { "accept": false, "error": "version-missing" }
+    },
+    {
+      "name": "request_with_spec",
+      "kind": "request",
+      "input": { "method": "ocr", "params": { "image": "C:\\截图\\中文 文件.png", "spec": "small" } },
+      "expect": { "jsonrpc": "2.0", "method": "ocr", "params": { "image": "C:\\截图\\中文 文件.png", "spec": "small" } }
+    },
+    {
+      "name": "request_without_spec_omits_the_key",
+      "kind": "request",
+      "note": "缺省档位是**不带 spec 键**（由引擎落 tiny），不是发 \"auto\" —— 值域真相在设置侧，服务端不认 auto。",
+      "input": { "method": "ocr", "params": { "image": "C:\\a.png" } },
+      "expect": { "jsonrpc": "2.0", "method": "ocr", "paramsAbsent": ["spec"], "params": { "image": "C:\\a.png" } }
+    },
+    {
+      "name": "rpc_error_envelope_surfaces_message",
+      "kind": "error",
+      "input": { "jsonrpc": "2.0", "id": 1, "error": { "code": -32602, "message": "缺少参数 image（图片路径）" } },
+      "expect": { "code": -32602, "messageContains": "image" }
+    },
+    {
+      "name": "rpc_error_without_message_is_still_surfaced",
+      "kind": "error",
+      "note": "错误响应缺 message ⇒ 客户端必须给出占位原因（如『未知错误(带码)』），**不得**当成成功或静默返回空结果。",
+      "input": { "jsonrpc": "2.0", "id": 1, "error": { "code": -32603 } },
+      "expect": { "code": -32603 }
+    }
+  ]
+}

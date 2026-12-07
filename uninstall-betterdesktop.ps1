@@ -9,7 +9,7 @@
 #    5) delete the install folder + deployment.json  (user data kept unless -PurgeUserData)
 #
 #  Also, in step 2: delete the "BetterDesktop Core Ensure" scheduled task (S3-4 crash fallback).
-#  Leaving it behind would make it keep firing every 5 minutes after the files are gone.
+#  Leaving it behind would make it keep firing every minute after the files are gone.
 #    6) restart explorer
 #
 #  Order matters: the A-route package's ExternalLocation points AT the install folder, so it must
@@ -86,12 +86,14 @@ function Get-RunningOrNull([string]$name) {
 # 'betterdesktop-core' is lower-case/hyphenated because that is the actual process name (= the
 # cargo crate name). Leaving it out was a real defect: core stays running, keeps its exe mapped,
 # and the install folder then cannot be deleted in step 5.
+# 2026-11-14: the Rust clipboard panel process name is NON-ASCII (the cargo package name) and cannot
+# be a literal in this ASCII-only .ps1; decode it from its UTF-8 bytes.
+$rustPanelProc = [Text.Encoding]::UTF8.GetString([byte[]](229,137,170,232,180,180,230,157,191,233,157,162,230,157,191))
 $componentNames = @('betterdesktop-core', 'BetterDesktop.Watchdog', 'BetterDesktop.Tray', 'BetterDesktop.Host',
-                    'BetterDesktop.DesktopControl', 'BetterDesktop.Clipboard.Panel',
+                    'BetterDesktop.DesktopControl',
                     'BetterDesktop.Clipboard.Engine', 'BetterDesktop.Index.Engine',
-                    'betterdesktop-capture', 'betterdesktop-ocr-engine',
-                    'betterdesktop-translate-engine', 'convert-engine',
-                    'BetterDesktop.LiveTranslate', 'BetterDesktop.Settings')
+                    'BetterDesktop.Capture', 'BetterDesktop.Settings',
+                    $rustPanelProc)
 
 # Wait until every component is really gone. A fixed sleep is not enough: a process that is still
 # shutting down keeps its DLLs mapped, which makes the later folder delete fail (real incident).
@@ -200,7 +202,7 @@ $recoveryExe = if ($root) { Join-Path $root 'BetterDesktop.Recovery.exe' } else 
 
 # ---- 0. stop the lifecycle owner FIRST ----
 # core is the supervisor: it (a) pulls supervised components back within seconds and (b) is itself
-# restarted by the 'BetterDesktop Core Ensure' scheduled task every 5 minutes. Stopping the other
+# restarted by the 'BetterDesktop Core Ensure' scheduled task every minute. Stopping the other
 # components while a supervisor is still alive means racing a respawn; and leaving core alive keeps
 # betterdesktop-core.exe mapped, which makes the install-folder delete in step 5 fail (the folder
 # looks empty but cannot be removed).

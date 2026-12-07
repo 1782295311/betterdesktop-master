@@ -46,6 +46,88 @@
     ],
     "responsibility": "**值域校验（这个键该是 bool 还是字符串）由调用方负责** —— core 只判\"是不是合法 JSON 字面量\"。理由：键表属于 UI 侧（托盘/设置中心知道 components.desktop 是 bool），core 复制一份键类型表就等于长出第二份真相。"
   },
+  "_ctl_set_many": {
+    "why": [
+      "一次「桌面控制」翻转要写 1~3 把键（主键 + 显式留痕键 + 复位键）。逐条 @ctl|set = 多次落盘，",
+      "中途任何一次失败都会留下\"主键已翻、覆盖键未翻\"的半成品状态 —— 那个代价在",
+      "launch/cli/HeadlessExecutor.cs 的 ToggleKey 注释里自陈过（\"要拿回原子性，需要 core 侧一条",
+      "多键批量 set\"）。本 verb 把整组键收成**一次读-合并-写**：同一把 SAVE_MUTEX、同一个临时文件、",
+      "一次 rename ⇒ 要么全部落盘，要么磁盘保持原样。"
+    ],
+    "argShape": "arg = **一个 JSON 数组**，元素形状 `{\"key\": \"<点分键>\", \"value\": <JSON 字面量>}`（与 @ctl get/set 的响应字段同名，不另立一套拼法）。",
+    "whyJsonBody": "为什么 arg 换 JSON 而不继续用空格/逗号分隔：批量要放**多个**键值对，而值本身可以含空格、逗号、引号与大括号（如 clipboard 的应用规则就是一段 JSON 数组文本）。分隔符方案在这里必然歧义。",
+    "framingNote": "切分规则（shapes.splitRule：arg = 其余段用 '|' 重拼）对 JSON 体**同样成立** ⇒ 值里含 '|' 不会把消息切坏；用例 ctl-set-many-pipe-in-json 钉这一条。",
+    "parseRule": [
+      "① arg 必须能解析为 JSON **数组**；② 每个元素必须是对象、含**非空字符串** key、且 value 字段存在；",
+      "③ 任一条不满足 → **整条请求被拒且不动磁盘**（不允许只写前一半）；畸形参数的错误码沿用 set 的先例",
+      "   `unknown-verb`（本表只有六个码，为它加第七个要同时改 protocol.rs / response.codes / 文档 / C# 四处）；",
+      "④ 值域（这个键该是 bool 还是字符串）仍由调用方负责 —— 与 _ctl_set.responsibility 同一口径。"
+    ],
+    "duplicateKeys": "同一批里重复的键：**后出现的覆盖先出现的**，且沿用磁盘原序里的原位（IndexMap 语义）。这与逐条 set 的既有行为一致，刻意**不**新增一种拒绝路径。",
+    "emptyBatch": "空数组 [] → ok:true + data.count=0，**不碰磁盘**。幂等结果不是错误（见 docs/architecture/error-codes.md §四）：这条请求被正确处理了，只是没有键要写。",
+    "response": "{\"ok\":true,\"verb\":\"set-many\",\"data\":{\"count\":<写入键数>,\"keys\":[\"<键>\", …]}}",
+    "examples": [
+      "BDMC1|@ctl|set-many|[{\"key\":\"components.dock\",\"value\":false},{\"key\":\"desktop.taskbarExplicitVisible\",\"value\":false}] → 两把键一次落盘",
+      "BDMC1|@ctl|set-many|[] → ok:true、count=0（无事可做，磁盘不动）",
+      "BDMC1|@ctl|set-many|{\"key\":\"a\",\"value\":true} → 拒绝（不是数组），不写盘",
+      "BDMC1|@ctl|set-many|[{\"key\":\"a\",\"value\":true},{\"key\":\"b\"}] → 拒绝**整批**（第二元素没有 value），第一把键也不会落盘"
+    ]
+  },
+  "verbs": {
+    "note": [
+      "**本表是 BDMC1 控制形态的命令表（唯一权威源）**。Rust 侧 `runtime/core/src/protocol.rs` 的",
+      "`Verb::ALL` 是它的逐字镜像，门禁 `verify-protocol-contract.ps1` 比对两边并逐个检查分派臂是否存在。",
+      "新增一条 verb 的顺序：① 先改本表 → ② Rust 加枚举变体（`dispatch_control` 的穷尽匹配会立刻在编译期",
+      "报缺臂）→ ③ 调用方与文档。",
+      "为什么要单独立这张表：2026-10-01 实测 `handover-check-now` **有 handler、有两个真实调用方**",
+      "（安装器 BetterDesktop.iss 两处 + 新 core 的交接 nudge handover.rs），**唯独 match 没有臂** ——",
+      "命令表散在五处、且分派用字符串 match 时，这种\"半接线\"不会让编译、单测、README 任何一处变红，",
+      "而用户侧看到的是\"升级时旧 core 被强杀\"。",
+      "2026-10-01 同一套调用方机检又抓出一起：`settings.rs` 的注释宣称设置中心的重置按钮会发 `@ctl|reset-settings`，",
+      "而该词既不在表里、也没有分派臂，`reset_all()` 长期是 dead code —— 按钮于是自己 `File.Delete`，",
+      "正面绕过『core 是 settings.json 唯一写者』。现在 verb / 分派臂 / 调用方三处齐了。"
+    ],
+    "list": [
+      "status",
+      "start",
+      "stop",
+      "toggle",
+      "get",
+      "set",
+      "set-many",
+      "task",
+      "shutdown",
+      "reset-settings",
+      "warm_up",
+      "cool_down",
+      "handover-check-now",
+      "keep_awake_arm",
+      "keep_awake_renew",
+      "keep_awake_release",
+      "retire"
+    ],
+    "args": {
+      "status": "无参数",
+      "start | stop | toggle": "<组件名>",
+      "get": "<点分配置键>",
+      "set": "<点分配置键> <JSON 字面量>（见 _ctl_set）",
+      "set-many": "JSON 数组体 [{\"key\":\"<点分配置键>\",\"value\":<JSON 字面量>}, …]（见 _ctl_set_many；一次原子落盘，值域仍由调用方负责）",
+      "task": "status | register | unregister",
+      "shutdown": "无参数",
+      "reset-settings": "无参数（删除 settings.json；响应 data.deleted 区分\"删了一份\"与\"本来就没有\"）",
+      "warm_up | cool_down": "<组件名>",
+      "handover-check-now": "无参数",
+      "keep_awake_arm": "<timeout_secs>,<reason> —— 时长在前、自由文本在后：arg 允许含 '|'，reason 允许含逗号，按位置解析就永远不会被它带偏",
+      "keep_awake_renew": "<token>,<timeout_secs>",
+      "keep_awake_release": "<token>",
+      "retire": "无参数（core 更新链路发 retire → 经 Agent 控制管道 BetterDesktop.AgentCmd 转发 → Agent 卸钩退进程）"
+    },
+    "keepAwake": {
+      "whyCoreHoldsIt": "SetThreadExecutionState 是**按线程**生效的：发请求的线程一退出，请求就静默消失（CLI 发完即退、壳的工作线程会换）。core 的 bd-core-supervisor 线程永不退出，由它统一持有，账本与系统状态才只有一处真相。",
+      "boundedLease": "arm 必须带硬超时，上限 4 小时（超上限夹紧到 4h 并在响应的 timeoutSecs 里如实回报）；到期由 supervisor 每 tick 的 check_expired() 强制收回并 WARN。调用方崩溃、忘记释放、管道断开，后果都只到 deadline 为止 —— C11『不得无条件阻止睡眠』靠这个落地，而不是靠调用方自觉。",
+      "idempotence": "renew / release 打到不存在的 token 返回 **ok:true + renewed/released=false**（请求被正确处理了，只是没东西可续/可放）。调用方要能区分\"我没持有\"与\"core 出故障了\"。"
+    }
+  },
   "invalidReasons": [
     "empty —— 去掉行终止符后为空",
     "too-large —— 字节数超过 maxMessageBytes",
@@ -57,7 +139,8 @@
     "note": "仅控制形态有响应；单行紧凑 JSON（不得含换行）。",
     "ok": "{\"ok\":true,\"verb\":\"<verb>\",\"data\":{...}}",
     "err": "{\"ok\":false,\"verb\":\"<verb>\",\"error\":\"<code>\",\"message\":\"<人类可读>\"}",
-    "codes": ["unknown-verb", "unknown-component", "forbidden", "internal", "too-large"]
+    "codes": ["payload-too-large", "unknown-verb", "unknown-component", "gate-closed", "forbidden", "internal-error"],
+    "codesNote": "本表 2026-10-01 修正过：此前写的是 internal / too-large（而两侧代码与 docs/architecture/error-codes.md 用的是 internal-error / payload-too-large），且漏了 gate-closed。当时没有任何门禁比这张表，所以错了三年没人发现 —— 现在由 protocol-contract 门禁比 Rust 枚举 ↔ 本表 ↔ 文档三处。"
   },
   "cases": [
     { "name": "legacy-simple", "input": "BDMC1|convert|C:\\Users\\a.pdf", "expect": { "kind": "legacy", "head": "convert", "arg": "C:\\Users\\a.pdf" } },
@@ -75,6 +158,9 @@
     { "name": "ctl-start-component", "input": "BDMC1|@ctl|start|desktop", "expect": { "kind": "control", "head": "start", "arg": "desktop" } },
     { "name": "ctl-stop-component", "input": "BDMC1|@ctl|stop|desktop", "expect": { "kind": "control", "head": "stop", "arg": "desktop" } },
     { "name": "ctl-set-value-with-space", "input": "BDMC1|@ctl|set|components.dock false", "expect": { "kind": "control", "head": "set", "arg": "components.dock false" } },
+    { "name": "ctl-set-many-batch", "input": "BDMC1|@ctl|set-many|[{\"key\":\"components.dock\",\"value\":false},{\"key\":\"desktop.taskbarExplicitVisible\",\"value\":true}]", "expect": { "kind": "control", "head": "set-many", "arg": "[{\"key\":\"components.dock\",\"value\":false},{\"key\":\"desktop.taskbarExplicitVisible\",\"value\":true}]" } },
+    { "name": "ctl-set-many-pipe-in-json", "input": "BDMC1|@ctl|set-many|[{\"key\":\"k\",\"value\":\"a|b\"}]", "expect": { "kind": "control", "head": "set-many", "arg": "[{\"key\":\"k\",\"value\":\"a|b\"}]" } },
+    { "name": "ctl-set-many-empty-arg", "input": "BDMC1|@ctl|set-many|", "expect": { "kind": "control", "head": "set-many", "arg": "" } },
     { "name": "ctl-get-key", "input": "BDMC1|@ctl|get|components.dock", "expect": { "kind": "control", "head": "get", "arg": "components.dock" } },
     { "name": "ctl-pipe-inside-arg", "input": "BDMC1|@ctl|set|k a|b", "expect": { "kind": "control", "head": "set", "arg": "k a|b" } },
     { "name": "ctl-empty-verb", "input": "BDMC1|@ctl||x", "expect": { "kind": "invalid", "reason": "empty-head" } },

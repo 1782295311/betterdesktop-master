@@ -1,0 +1,571 @@
+{
+  "_comment": [
+    "core 的组件表 —— core 职责三件套：检测者 + 生命周期管理者 + 用户开关入口。",
+    "",
+    "开关位清单：**不在这里抄一份** —— 键名、分组与初始值的唯一来源是 src/feature.rs 的 `keys` + `REGISTRY`。",
+    "  此处曾手抄\"12 个 gate key\"而实际已有 14 个（抄的会烂）；组件 gate 引用未知键由测试",
+    "  `component_gates_reference_known_keys` 拦住，键数与形状由 `key_contract_fixed_shape` 钉死。",
+    "",
+    "不设 gate 的组件（8 个）：",
+    "  convert-engine / ocr-engine / ocr-engine-2 / system-tools —— 被上层功能工作集引用的基础设施引擎，开关在上层功能那一侧",
+    "  settings / desktop-controls —— core 自身的界面入口，关掉它们 = 用户再也打不开任何开关",
+    "  ui-observe —— AI 观测面入口非用户触发面（2026-11-16 增设，见 .agents/notes/proposed/feature/2026-11-16-ai-ui-observation.md）",
+    "  native-menu-service —— 右键弹层唯一生产通道（C# COM 弹层 2026-11-23 退役批删除，双宿主键 context-menu.engine 随之移除），非用户触发面",
+    "（index-engine / translate-engine 自 2026-09-28 起各有 gate；capture 与 shellmenu 一直有）",
+    "",
+    "纪律：",
+    "  1. 一条能力只一条条目。panel 自己区分裸起 vs --open 是它的内部实现。",
+    "  2. desired 三态：running = core 保证在跑；on-demand = 不主动拉、但可被 hint 预热；stopped = 停且不拉。",
+    "  3. tier 决定监护规则：foundation 地基 + infrastructure 引擎 + extension 面板/工具 + surface 桌面脸。",
+    "  4. gate = settings.json 扁平点分键。键**必然存在**（core 启动时按 feature.rs 的 default 物化缺失键），",
+    "     故 GATE_DEFAULT=false 只是\"文件被手工改坏\"的兜底，不是出厂路径上的分支。",
+    "  5. type=tool 即便 desired=running 也不得被 reconcile 自动拉起（跑完即退）。",
+    "  6. warmUp=false 的 on-demand 组件不参与 warm_up_infra_engines() 的批量预热；",
+    "     它仍可被显式 start 拉起。OCR 第二路用它，避免空闲态常驻双份 ONNX Runtime。",
+    "",
+    "desired / tier / type / power / gate / hidden / warmUp 解析与 schema 校验在 components.rs 同处，",
+    "此处改结构 = 那里的 parse/validate 自动生效（一处来源）。hidden 只隐藏托盘/用户菜单，",
+    "不影响显式 start 与监护；warmUp 单独控制批量预热（OCR 第二路 hidden + warmUp=false）。",
+    "",
+    "presence（2026-12-05 在场闸门 / 非干扰红线）：缺省 = 全屏/D3D 独占、演示模式、DWM 重建期间让位，",
+    "动作 hide（DWM cloak，窗口从合成器摘掉但进程与状态不动）。只有三种显式例外：",
+    "  desktop 自绘桌面 → yieldOn []（它就在壁纸层，撤面等于黑屏）；",
+    "  live-translate → action stop（cloak 挡不住它的截屏+OCR，让位必须真停）；",
+    "  shellmenu 是 COM DLL、没有窗口 → yieldOn []。",
+    "缺省必须让位：新增一个 surface/panel 组件时忘写 presence，也只能更保守，不能更打扰。"
+  ],
+  "components": [
+    {
+      "name": "desktop",
+      "label": "自绘桌面",
+      "exe": "自绘桌面.exe",
+      "desired": "running",
+      "tier": "surface",
+      "type": "process",
+      "gate": "components.desktop",
+      "_packaging": "dev-only: C# launch/host 内嵌桌面插件，没有独立 exe；产品发布链不收集，不得按本行 exe 判断已交付",
+      "_presence": "自绘桌面在壁纸层，不参与游戏画面的合成竞争；让它位等于给用户一块黑屏。",
+      "presence": {
+        "yieldOn": []
+      },
+      "stopFlag": "desktop-stopped.flag",
+      "liveness": "pipe",
+      "livenessPipe": "BetterDesktop.DesktopCmd",
+      "power": {
+        "onSuspend": "freeze",
+        "onResume": "probe-and-reinit",
+        "keepAwake": false
+      }
+    },
+    {
+      "name": "menubar",
+      "label": "顶部菜单栏",
+      "exe": "菜单栏.exe",
+      "desired": "running",
+      "tier": "surface",
+      "type": "process",
+      "gate": "components.menubar",
+      "watch": ["menu-host"],
+      "_watchNote": "菜单栏.exe 只是 206KB 的 apphost，真正的代码在 menu-host\\*.dll。部署指纹必须把该目录算进去，否则 C# 壳换版后旧进程会一直被当成“在跑”。目录递归统计会跳过 *.log —— menu-host\\debug.log 是运行时持续写入的，算进去会导致每 6 秒重载一次。",
+      "owns": ["menu-host"],
+      "_ownsNote": "custody：menu-host 是菜单栏宿主自带的运行时+私有副件（含两份引擎副本），装完之后由宿主铺开，不属于安装载荷 —— required-files.json 不该、也不能声明它（载荷里没有这个目录）。仅对 --audit 生效，不参与部署指纹（改了不重载）。",
+      "stopFlag": "menubar-stopped.flag",
+      "power": {
+        "onSuspend": "freeze",
+        "onResume": "probe-and-reinit",
+        "keepAwake": false
+      }
+    },
+    {
+      "name": "dock",
+      "label": "底部 Dock（Rust 面 runtime/ui-dock，由 shell-host 面表宿主装载；2026-11-18 从 C# BetterDesktop.Dock.exe 换源，2026-12-03 合并掉自任宿主形态）",
+      "exe": "桌面坞.exe",
+      "desired": "running",
+      "tier": "surface",
+      "type": "process",
+      "gate": "components.dock",
+      "owns": ["menubar-data"],
+      "_ownsNote": "custody：menubar-data 是 Dock 拉起的数据宿主（实测 BetterDesktop.MenuBarData.exe 的父进程就是 桌面坞.exe，2026-12-06），目录自带一套 .NET 运行时 + 引擎副本，不在安装载荷里。仅对 --audit 生效，不参与部署指纹。",
+      "stopFlag": "dock-stopped.flag",
+      "power": {
+        "onSuspend": "freeze",
+        "onResume": "probe-and-reinit",
+        "keepAwake": false
+      }
+    },
+    {
+      "name": "dock-settings",
+      "label": "Dock 设置面（Rust eframe：外观/倒影/材质/键盘/运行区/引擎档/固定列表管理）",
+      "exe": "dock设置.exe",
+      "desired": "on-demand",
+      "tier": "extension",
+      "type": "panel",
+      "gate": "components.dock",
+      "stopFlag": "dock-settings-stopped.flag",
+      "power": {
+        "onSuspend": "freeze",
+        "onResume": "probe-and-reinit",
+        "keepAwake": false
+      },
+      "_note": "2026-11-21 P2 第②件新建（非换源）：Dock 设置面原本是独立装饰窗宿主（runtime/ui-dock-settings，bin dock设置.exe），本批登记进编制并进面表（faces.json resident=false 按需面）——shell-host 面档经请求通道 face/show dock-settings 驱动；独立 exe 形态保留（默认形态宿主未跑时照常独立窗），双形态 retireBy 台账已有同族登记（panel-exe-launch 同款处置）。gate 复用 components.dock（dock 关时设置面无意义）。"
+    },
+    {
+      "name": "wintaskbar",
+      "label": "任务栏外观",
+      "exe": "BetterDesktop.WinTaskbar.exe",
+      "desired": "on-demand",
+      "tier": "surface",
+      "type": "process",
+      "gate": "components.wintaskbar",
+      "_packaging": "dev-only: C# launch/host 的 TaskbarAppearancePlugin，没有独立 exe；产品不发布该宿主",
+      "_note": "2026-12-05 由 running 改为 on-demand：产品包无此 exe，running 会让 core 每轮 reconcile 尝试拉起、退避后熔断，日志长期刷 not deployed。dev 需要时显式 start。",
+      "stopFlag": "wintaskbar-stopped.flag",
+      "power": {
+        "onSuspend": "freeze",
+        "onResume": "probe-and-reinit",
+        "keepAwake": false
+      }
+    },
+    {
+      "name": "clipboard-engine",
+      "label": "剪贴板历史引擎（后台采集 + 索引）",
+      "exe": "BetterDesktop.Clipboard.Engine.exe",
+      "desired": "running",
+      "tier": "infrastructure",
+      "type": "process",
+      "gate": "features.clipboard.capture.enabled",
+      "power": {
+        "onSuspend": "freeze",
+        "onResume": "reinit",
+        "keepAwake": false
+      }
+    },
+    {
+      "name": "clipboard-panel",
+      "label": "剪贴板历史面板",
+      "exe": "剪贴板面板.exe",
+      "desired": "on-demand",
+      "tier": "extension",
+      "type": "panel",
+      "gate": "features.clipboard.panel.enabled",
+      "_packaging": "optional: 安装器 Components=clipboard；用户取消勾选时允许不存在，不得写进 required-files 的无条件主清单"
+    },
+    {
+      "name": "clipboard-panel-open",
+      "label": "剪贴板历史面板（打开动作）",
+      "exe": "剪贴板面板.exe",
+      "desired": "on-demand",
+      "tier": "extension",
+      "type": "tool",
+      "args": "--open",
+      "gate": "features.clipboard.panel.enabled",
+      "_packaging": "optional: 与 clipboard-panel 同一镜像/同一安装器可选组件；不得写进 required-files 的无条件主清单",
+      "_note": "【2026-09-28 补条目】壳侧 CoreComponents.ClipboardPanelOpen 一直在引用这个名字，表里却没有 ⇒ 门禁 B5 报『运行时 unknown-component（点了没反应）』，热键/托盘『打开面板』在 core 侧根本没有可寻址的组件。与 clipboard-panel **同镜像、不同动作**（open=把面板叫到前台；panel=常驻入口面），先例见 desktop-controls 与 capture 的 args 形态。gate 与 clipboard-panel 同键：面板关掉后任何入口都拉不起它"
+    },
+    {
+      "name": "island",
+      "label": "灵动岛",
+      "exe": "BetterDesktop.Island.exe",
+      "desired": "running",
+      "tier": "surface",
+      "type": "process",
+      "gate": "island.enabled",
+      "_packaging": "dev-only: C# launch/host 的 IslandPlugin，没有独立 exe；产品不发布该宿主，灵动岛当前不是交付面",
+      "stopFlag": "island-stopped.flag",
+      "power": {
+        "onSuspend": "freeze",
+        "onResume": "probe-and-reinit",
+        "keepAwake": false
+      }
+    },
+    {
+      "name": "pet",
+      "label": "3D 桌宠引擎（brain/llm/body 三模块；body = 独立 Godot 渲染进程 GodotPet.exe，Job 整树回收）",
+      "exe": "betterdesktop-pet-engine.exe",
+      "desired": "on-demand",
+      "tier": "extension",
+      "type": "process",
+      "gate": "components.pet",
+      "_packaging": "experimental: brain crate exists but is not in build-core/publish, and the Godot body (GodotPet.exe) is absent from the repo; not a product payload item",
+      "stopFlag": "pet-stopped.flag",
+      "power": {
+        "onSuspend": "freeze",
+        "onResume": "probe-and-reinit",
+        "keepAwake": false
+      },
+      "_note": "2026-11-21 P2 收口（B5=A 拍板）：pet-engine 自监护接门控（main.rs 单实例 Mutex + body.rs Job 整树回收 + 看门狗），C# shell-pet 插件的门控/监护职责移交本行；components.pet gate（feature.rs 19 键，默认关）纵深防御同源。engines 侧 pet-engine 是 L1，本行 exe = 其 cargo 产物原名。Godot 渲染栈保留（B5 否决 egui 化重写 3D）。"
+    },
+    {
+      "name": "hotkeys-panel",
+      "label": "热键侧板（Rust eframe/egui 透明常驻侧板）",
+      "exe": "BetterDesktop.HotkeysPanel.exe",
+      "desired": "running",
+      "tier": "extension",
+      "type": "panel",
+      "gate": "hotkeys-panel.enabled"
+    },
+    {
+      "name": "widgets",
+      "label": "桌面组件（Rust eframe/egui 宿主：时钟 / 系统监控 / 今日待办，三档样式）",
+      "exe": "桌面组件.exe",
+      "desired": "running",
+      "tier": "extension",
+      "type": "process",
+      "gate": "widgets.enabled",
+      "stopFlag": "widgets-stopped.flag",
+      "power": {
+        "onSuspend": "freeze",
+        "onResume": "probe-and-reinit",
+        "keepAwake": false
+      },
+      "_note": "2026-11-19 换源：宿主从 C# WPF（shell/shell-widgets）改为 Rust eframe/egui（runtime/ui-widgets），exe 名与 gate/stopFlag/power 契约全部不变，core 不需要改任何一行。历史：2026-10-18 从菜单栏.exe 的 widgets 插件迁出为独立进程（装饰类组件不挂 250MB 宿主）。交互改了语义：C# 版是「右键橱窗 → 摆放」，Rust 版是「按住 Alt 就地编辑」（Alt+单击标题切档、Alt+拖动摆位、Alt+右键删卡、Alt+单击待办空白添加）。状态文件也换了：C# 写 settings.json 的 widgets.instances，Rust 版自管 %APPDATA%\\BetterDesktop\\widgets.rust.json（core 是 settings.json 的唯一写者，第二个进程改它会被内存快照盖回去）。"
+    },
+    {
+      "name": "live-translate",
+      "label": "实时屏幕翻译（Rust eframe 覆盖层 runtime/ui-live-translate；2026-11-19 从 C# 换源）",
+      "exe": "BetterDesktop.LiveTranslate.exe",
+      "desired": "running",
+      "tier": "extension",
+      "type": "process",
+      "gate": "features.translate.enabled",
+      "_note": "【2026-09-27】独立覆盖层进程（历史 C# 宿主 shell-live-translate-host 已于 2026-11-23 退役，现行 = Rust runtime/ui-live-translate），替代原 translate-panel（该 exe 从未存在）。desired=running：gate 开着就常驻，Ctrl+Alt+T 三态（关→开→暂停）由进程内热键自管",
+      "_presence": "覆盖层只是它的一半：cloak 掉窗口后它仍在截屏 + OCR + 调翻译引擎，GPU/CPU 占用照旧。让位必须真停进程。",
+      "presence": {
+        "action": "stop"
+      }
+    },
+    {
+      "name": "index-engine",
+      "label": "索引引擎（文件 + 应用）",
+      "exe": "BetterDesktop.Index.Engine.exe",
+      "desired": "on-demand",
+      "tier": "infrastructure",
+      "type": "process",
+      "gate": "features.index.enabled",
+      "_note": "【2026-09-28 收进 core 纳管】此前不设 gate ⇒ C# 侧的『搜索索引』开关写一把 core 不认的键，core 既不随之起也不随之停。现由 feature.rs keys::INDEX 定名：开 = 允许被引用拉起，关 = 若在跑则停（must_stop），desired 仍是 on-demand（core 不常驻它）。引擎自身的 extensions.index.* **配置节**照常保留，那是配置不是开关",
+      "power": {
+        "onSuspend": "freeze",
+        "onResume": "reinit",
+        "keepAwake": false
+      }
+    },
+    {
+      "name": "convert-engine",
+      "label": "格式转换引擎（md/html/图片互转）",
+      "exe": "格式转换引擎.exe",
+      "desired": "on-demand",
+      "tier": "infrastructure",
+      "type": "process",
+      "warmUp": false,
+      "_note": "不设 gate —— 被上层功能与 ocr-engine 共用，挂任一方都会误伤另一方。exe 用 cargo 原始名 格式转换引擎.exe；发布链同时落一份 ASCII 别名 convert-engine.exe（pack-installer/publish 的必检清单与部分壳侧展示用它），两份同源，core 按本行中文名定位。2026-11-23 修正：此前 _note 写“发布脚本不做重命名”与 publish.ps1 实际只落 ASCII 名不符，core 会找不到 exe。2026-12-05：warmUp=false —— 本引擎是一次性 CLI（argv 必须带 capabilities/run/probe），无参启动即 exit 2；批量预热会把它拉成“启动→退出→记失败”的假故障。",
+      "power": {
+        "onSuspend": "freeze",
+        "onResume": "reinit",
+        "keepAwake": false
+      }
+    },
+    {
+      "name": "system-tools",
+      "label": "系统工具只读数据服务（文件事实源）",
+      "exe": "系统工具服务.exe",
+      "desired": "on-demand",
+      "tier": "infrastructure",
+      "type": "process",
+      "liveness": "pipe",
+      "livenessPipe": "BetterDesktop.SystemTools",
+      "_note": "【2026-11-18 数据服务收进 core】无 gate / on-demand：core 不常驻、不主动拉起，只在消费者经 CoreComponents.SystemTools 发 start 时拉起；服务自身 90 秒无请求且无活跃连接即退场。liveness=pipe 以数据管道为真，不按同名进程猜活。单实例由服务侧命名 mutex 兜底（Local\\BetterDesktop.SystemTools.SingleInstance-<pipe hash>），core 的重复 start 与消费者直连都拿不到第二个进程。只读文件事实源：list_directory/stat/preview_file；写操作仍走 ops + AI 控制面",
+      "power": {
+        "onSuspend": "freeze",
+        "onResume": "reinit",
+        "keepAwake": false
+      }
+    },
+    {
+      "name": "disk-engine",
+      "label": "磁盘管家引擎",
+      "exe": "BetterDesktop.Disk.Engine.exe",
+      "desired": "on-demand",
+      "tier": "infrastructure",
+      "type": "process",
+      "gate": "features.disk.enabled",
+      "_note": "【2026-11-12 磁盘管家】Rust 独立引擎（engines/engine-disk，管道 BetterDesktop.Disk.Engine、magic BDDK1|）：space/scan/clean/status/apply_settings/shutdown。gate 关 = 拒绝被拉起（must_stop 若在跑则停），desired 仍 on-demand（core 不常驻，面板经 CoreComponents.DiskEngine 按需 ensure）。引擎自身的 extensions.disk.* **配置节**（warn-free-mb/enabled/extra-protected）是配置不是开关——与 index-engine 同口径；阈值键 extensions.disk.warn-free-mb 同时被 core 的 diskwatch（低空间预警）与 C# 面板只读，一个真相源",
+      "power": {
+        "onSuspend": "freeze",
+        "onResume": "reinit",
+        "keepAwake": false
+      }
+    },
+    {
+      "name": "disk-panel",
+      "label": "磁盘管家面板（Rust eframe runtime/ui-disk-panel；2026-11-19 从 C# 换源）",
+      "exe": "BetterDesktop.DiskPanel.exe",
+      "desired": "on-demand",
+      "tier": "extension",
+      "type": "panel",
+      "gate": "features.disk.panel.enabled",
+      "_packaging": "optional: 安装器 Components=disk；用户取消勾选时允许不存在，不得写进 required-files 的无条件主清单",
+      "_note": "【2026-11-12 磁盘管家】C# WPF 面板（shell-disk）：消费 disk-engine 的 space/scan/clean 线格式。gate 与引擎分开（features.disk.panel.enabled）：可只关面板保留引擎、或反之。exe 名由 C# 侧定（与 C# 队友约定）",
+      "power": {
+        "onSuspend": "freeze",
+        "onResume": "reinit",
+        "keepAwake": false
+      }
+    },
+    {
+      "name": "ocr-engine",
+      "label": "OCR 引擎（PP-OCRv6，屏幕取词 / 截图识字）",
+      "exe": "文字识别引擎.exe",
+      "desired": "on-demand",
+      "tier": "infrastructure",
+      "type": "process",
+      "_note": "不设 gate —— 被截图与实时翻译共用（壳侧入口 = shell-ocr-ipc/Ipc/OcrEngineLauncher（2026-11-23 从 shell-live-translate/Ipc 拆回独立包），按名字问 core 拉起）。exe 用 cargo 原始名：publish-modules.ps1:139 与 pack-installer.ps1:181 都按 文字识别引擎.exe 落盘/校验，没有任何脚本做重命名（runtime/ocr-engine/README.md 的『部署名 BetterDesktop.Ocr.Engine.exe』是空头支票，别照它改这张表）",
+      "power": {
+        "onSuspend": "freeze",
+        "onResume": "reinit",
+        "keepAwake": false
+      }
+    },
+    {
+      "name": "ocr-engine-2",
+      "label": "OCR 引擎 worker 2（PP-OCRv6 并行识别）",
+      "exe": "文字识别引擎.exe",
+      "desired": "on-demand",
+      "tier": "infrastructure",
+      "type": "process",
+      "args": "--instance 2 --idle-secs 120",
+      "hidden": true,
+      "warmUp": false,
+      "liveness": "pipe",
+      "livenessPipe": "BetterDesktop.Ocr.Engine.2",
+      "_note": "【2026-11-29 OCR 多开】同一 exe 的第二个独立 worker：独立管道（.2）、独立单实例 mutex（-i2）、独立 ONNX Runtime session。必须用 liveness=pipe 判活 —— 两条组件行共用一个 exe，按进程名判活会把 worker 1 误当成 worker 2；客户端 ocr.rs 的 OCR_WORKERS 常量与此处逐字对齐。warmUp=false：不参与 core 启动/托盘/热键触发的批量预热，只在真有并行作业时由客户端显式 start 拉起；否则空闲态会常驻两个 700 MB 级 ORT。--idle-secs 120：第二路空闲 2 分钟自退，尽快释放约 700 MB Private；主 worker 仍 600s。2026-11-29 复测双路在当前 i9-13900H 上反而更慢，客户端已改为默认单路（BD_OCR_WORKERS=2 才双路），此组件保留为实验/未来能力。无 gate，与 ocr-engine 同为被上层功能按需拉起的引擎。",
+      "power": {
+        "onSuspend": "freeze",
+        "onResume": "reinit",
+        "keepAwake": false
+      }
+    },
+    {
+      "name": "ocr-engine-dml",
+      "label": "OCR 引擎 DML worker（大图批量专用）",
+      "exe": "文字识别引擎.exe",
+      "desired": "on-demand",
+      "tier": "infrastructure",
+      "type": "process",
+      "args": "--instance 3 --idle-secs 120 --ep dml",
+      "hidden": true,
+      "warmUp": false,
+      "liveness": "pipe",
+      "livenessPipe": "BetterDesktop.Ocr.Engine.3",
+      "_note": "【2026-11-29 DML 产品化】同一 exe 的第三个独立 worker，进程级 --ep dml 钉死 DirectML（优先于 BD_OCR_EP 与 tiny 默认 CPU）。客户端 ocr.rs 只在 tiny 且选图 n>=16 时切到这一路：42 张重图冷启动 A/B 实测 DML 34.5s vs CPU 52.5s（净省 34.2%），n=8 也净胜但新机器首次 graph 编译 3.4s 会吃掉小批量，故 n<16 继续走主 worker CPU。独立管道 .3 / mutex -i3 / 120s idle；warmUp=false 不参与 core 批量预热，避免空闲常驻第三份 ORT。显式 BD_OCR_WORKERS=2 仍走 worker1+worker2（CPU 双路实验），不混入本路。",
+      "power": {
+        "onSuspend": "freeze",
+        "onResume": "reinit",
+        "keepAwake": false
+      }
+    },
+    {
+      "name": "translate-engine",
+      "label": "翻译引擎（离线 / 本地模型译文）",
+      "exe": "翻译引擎.exe",
+      "desired": "on-demand",
+      "tier": "infrastructure",
+      "type": "process",
+      "gate": "features.translate.enabled",
+      "_note": "gate 与 live-translate **同键**（用户口径：实用工具勾一次就用、取消勾一次就关）—— 勾选 ⇒ 覆盖层进程与引擎一起到位；取消 ⇒ core 既停覆盖层也停引擎，且 start 被拒 ⇒ 任何壳侧入口都拉不起它（键缺失=关，见 GATE_DEFAULT：从没勾选过的机器不会白占一个常驻进程）。写这个键的人就是 core 自己（tray::apply_toggle 按 feature::REGISTRY 落盘），所以这里不存在『壳写 A 键、core 读 B 键』的失联。provider=ollama/openai 时不经本引擎（库形态进程内直调，不受本 gate 约束）。crate = runtime/translate-engine（Rust，2026-09-28 依契约重建：原 engine-translate 从未提交过源码，只留下产物 exe）。exe 用 cargo 原始名，与 ocr-engine 同规：publish-modules.ps1 与 pack-installer.ps1 都按 翻译引擎.exe 落盘/校验，没有任何脚本做重命名",
+      "power": {
+        "onSuspend": "freeze",
+        "onResume": "reinit",
+        "keepAwake": false
+      }
+    },
+    {
+      "name": "capture",
+      "label": "截图工具",
+      "exe": "截图工具.exe",
+      "desired": "on-demand",
+      "tier": "extension",
+      "type": "tool",
+      "args": "--capture-now",
+      "gate": "extensions.screenshot.enabled",
+      "_note": "desired=on-demand + type=tool 本身就是按需；gate 控制用户是否能触发；Rust 实现见 runtime/capture"
+    },
+    {
+      "name": "settings",
+      "label": "设置中心（Rust eframe runtime/ui-settings；2026-11-19 从 C# 换源）",
+      "exe": "BetterDesktop.Settings.exe",
+      "desired": "on-demand",
+      "tier": "extension",
+      "type": "panel",
+      "gate": "components.settings.enabled",
+      "stopFlag": "settings-stopped.flag",
+      "power": {
+        "onSuspend": "freeze",
+        "onResume": "probe-and-reinit",
+        "keepAwake": false
+      },
+      "_note": "2026-11-21 第⑦批面档化（B4 拍板 PanelFace 模式）：settings 插件从独立 exe 出栈为面档（faces.json order=10，右缘大面板 8 分区导航）。bin 双形态共存（lib settings_ui + bin 独立窗）。gate=components.settings.enabled 新键（feature.rs 24→26 键）；face 适配 = SettingsApp::tick_for_face/paint_in（薄适配不是两套代码）。请求通道 show settings;open:<section>（8 分区 snake_case）。真机视觉对比随验收批。"
+    },
+    {
+      "name": "desktop-controls",
+      "label": "桌面控制菜单（Rust eframe runtime/ui-desktop-menu；2026-11-19 从 C# 自绘桌面 --desktop-controls 换源）",
+      "exe": "BetterDesktop.DesktopControl.exe",
+      "desired": "on-demand",
+      "tier": "extension",
+      "type": "tool"
+    },
+    {
+      "name": "ui-observe",
+      "label": "界面观测工具（AI UI 观测/控制入口：ui.snapshot、ui.desktop.observe、ui.desktop.act；一次性 tool 跑完即退，Rust 实现见 runtime/ui-observe；桌面引擎 tools/agent-desktop.exe，ADR-006）",
+      "exe": "界面观测.exe",
+      "desired": "on-demand",
+      "tier": "extension",
+      "type": "tool",
+      "_note": "不设 gate：AI/工具面入口非用户触发面（desktop-controls 同先例）；P1 交付物，三档入口规划见 .agents/notes/proposed/feature/2026-11-16-ai-ui-observation.md"
+    },
+    {
+      "name": "notification",
+      "label": "新装应用提醒面（Rust eframe：app-catalog 快照差集 → 右下角弹窗，一键固定到 Dock / 忽略）",
+      "exe": "通知提醒.exe",
+      "desired": "on-demand",
+      "tier": "extension",
+      "type": "panel",
+      "gate": "components.notification.enabled",
+      "stopFlag": "notification-stopped.flag",
+      "power": {
+        "onSuspend": "freeze",
+        "onResume": "probe-and-reinit",
+        "keepAwake": false
+      },
+      "_note": "2026-11-21 第⑤批第 1 小件（P2 面化标准流程）：数据 = app-catalog 快照 + installed-seen.json（与 C# AppSourceService 同文件互读互写）；面档 shell-host 按需装载（faces.json resident=false），bin 独立窗形态保留（默认形态宿主未跑时照常）。gate components.notification.enabled 为新键（feature.rs 19→20 键、FeatureToggleCatalog/基线同步）。"
+    },
+    {
+      "name": "quick-note",
+      "label": "便签速记面（Rust eframe：双浮窗——启动器条 + 编辑窗，文本持久化 extensions.quick-note.text）",
+      "exe": "便签速记.exe",
+      "desired": "on-demand",
+      "tier": "extension",
+      "type": "panel",
+      "gate": "extensions.quick-note.enabled",
+      "stopFlag": "quick-note-stopped.flag",
+      "power": {
+        "onSuspend": "freeze",
+        "onResume": "probe-and-reinit",
+        "keepAwake": false
+      },
+      "_note": "2026-11-21 第⑤批第 2 小件（P2 面化标准流程）：quick-note 插件从 cordis 宿主出栈为独立面进程（C# 宿主瘦身路线，dock/menubar 出栈同款双表并存）；gate=extensions.quick-note.enabled（C# 同口径开关，缺省关）。face 档 shell-host 按需装载（faces.json order=6），bin 便签速记.exe 独立窗形态保留。"
+    },
+    {
+      "name": "snippet",
+      "label": "片段速插面（Rust eframe：触发词候选→变量展开→剪贴板；Alt+Insert 唤起；不自动粘贴）",
+      "exe": "片段速插.exe",
+      "desired": "on-demand",
+      "tier": "extension",
+      "type": "panel",
+      "gate": "extensions.snippet.enabled",
+      "stopFlag": "snippet-stopped.flag",
+      "power": {
+        "onSuspend": "freeze",
+        "onResume": "probe-and-reinit",
+        "keepAwake": false
+      },
+      "_note": "2026-11-21 第⑤批第 3 小件（P2 面化标准流程）：snippet 插件从 cordis 宿主出栈为独立面进程（C# 宿主瘦身路线，dock/menubar/quick-note 出栈同款双表并存）；gate=extensions.snippet.enabled（扩展中心同族开关）。片段库 snippets.json 数据不进 settings.json（C# 同口径）。face 档 shell-host 按需装载（faces.json order=7），bin 片段速插.exe 独立窗形态保留。Alt+Insert 热键随批二键面桥补注册。"
+    },
+    {
+      "name": "window-tiling",
+      "label": "分屏动作面（Rust：10 区纯几何 + 边缘吸附判定 + SetWindowPos 应用；Ctrl+Alt+D1..D8 热键 + WH_MOUSE_LL 吸附；不自动粘贴不抢 Z 序）",
+      "exe": "分屏动作.exe",
+      "desired": "on-demand",
+      "tier": "extension",
+      "type": "panel",
+      "gate": "components.window-tiling.enabled",
+      "stopFlag": "window-tiling-stopped.flag",
+      "power": {
+        "onSuspend": "freeze",
+        "onResume": "probe-and-reinit",
+        "keepAwake": false
+      },
+      "_note": "2026-11-21 第⑤批第 4 小件（P2 面化标准流程）：window-tiling 插件从 cordis 宿主出栈为独立动作面进程（C# 宿主瘦身路线，quick-note/snippet 出栈同款双表并存）。**动作面**：zones 恒空——SetWindowPos 直接操作第三方窗口（无视觉呈现），zones/paint 是 Face 契约的空实现。gate=components.window-tiling.enabled 新键（feature.rs 20→21 键）。Alt+Ctrl+D1..D8 热键与 WH_MOUSE_LL 吸附钩子随批二键面桥接线。多屏精确口径随批二接 GetMonitorInfoW（rcWork）。"
+    },
+    {
+      "name": "shellmenu",
+      "label": "系统右键菜单",
+      "exe": "BetterDesktop.ShellMenu.dll",
+      "desired": "on-demand",
+      "tier": "surface",
+      "type": "process",
+      "gate": "shellmenu.comExtension",
+      "_note": "shellmenu 自注册，core 只维护其注册表一致性（见 shellmenu.rs）。2026-12-05 由 running 改为 on-demand：它是 COM DLL、不是可执行映像，running 会让监护器每轮 spawn .dll 必败并进入熔断；auto_start 同时对非 .exe 做源头拦截。",
+      "_presence": "COM DLL，没有可 cloak 的顶层窗口；它也不产生合成面。",
+      "presence": {
+        "yieldOn": []
+      },
+      "power": {
+        "onSuspend": "freeze",
+        "onResume": "reinit",
+        "keepAwake": false
+      }
+    },
+    {
+      "name": "quick-launcher",
+      "label": "快速启动器面（Rust eframe：中央浮窗聚合搜索——应用/设置/文件三源 + `>` 命令面板 + 最近使用；Ctrl+Alt+Space 唤起）",
+      "exe": "快速启动器.exe",
+      "desired": "on-demand",
+      "tier": "extension",
+      "type": "panel",
+      "gate": "components.quick-launcher.enabled",
+      "stopFlag": "quick-launcher-stopped.flag",
+      "power": {
+        "onSuspend": "freeze",
+        "onResume": "probe-and-reinit",
+        "keepAwake": false
+      },
+      "_note": "2026-11-21 第⑤批第 5 小件（P2 面化标准流程）：quick-launcher 插件从 cordis 宿主出栈为独立面进程（C# 宿主瘦身路线）。数据 = app-catalog 快照（应用源）+ settings_src 80 条 ms-settings 目录（设置源）+ recent-programs.json（与 C# recent 互读互写）+ **Rust 索引引擎 `search_files`（文件源，BDIX1；引擎未运行/构建中自动回退本地有界扫描）**。2026-11-23 第二批：C# `shell-quick-launcher` 及其测试已删除，文件源补齐后不再有 C# 独有实现。gate=components.quick-launcher.enabled（feature.rs 24 键）。face 档 shell-host 按需装载（faces.json order=9），bin 快速启动器.exe 独立窗形态保留。Ctrl+Alt+Space 热键随批二键面桥注册。打分口径直移植 C# ProgramSearchProvider（子序列 +1/+3 词首/+2 连续/+50 前缀/+40 完整词），文件分档 55/30/20 同 C# FileSearchProvider。"
+    },
+    {
+      "name": "native-menu-service",
+      "label": "原生右键菜单 Rust 服务（BDMN1 管道：右键弹层唯一生产通道，C# 消费方经命名管道调它弹 IContextMenu 原生菜单；单实例 + 空闲 300s 自退；Rust 实现见 runtime/ui-context-menu）",
+      "exe": "native-menu-service.exe",
+      "desired": "on-demand",
+      "tier": "extension",
+      "type": "panel",
+      "stopFlag": "native-menu-service-stopped.flag",
+      "power": {
+        "onSuspend": "freeze",
+        "onResume": "probe-and-reinit",
+        "keepAwake": false
+      },
+      "_note": "2026-11-23 右键 Rust 化切片转正 + 退役批收口：不设 gate——非用户触发面（ui-observe 无 gate 先例同口径）。C# COM 弹层 NativeMenuPopup 2026-11-23 退役批删除后本服务成为右键弹层唯一生产通道（双宿主键 context-menu.engine 随 C# 侧退役一并移除）；core 只管编制/预热/自退监管。自退是服务自身行为（300s 空闲），on-demand 下 core 不拉不护，kill 不触发守护。"
+    },
+    {
+      "name": "gallery",
+      "label": "组件中心（Rust eframe runtime/ui-gallery：12 卡 × 3 档位真实尺寸橱窗，点「放到桌面」投递意图给组件宿主落位）",
+      "exe": "组件中心.exe",
+      "desired": "on-demand",
+      "tier": "extension",
+      "type": "panel",
+      "gate": "components.gallery.enabled",
+      "stopFlag": "gallery-stopped.flag",
+      "power": {
+        "onSuspend": "freeze",
+        "onResume": "probe-and-reinit",
+        "keepAwake": false
+      },
+      "_note": "2026-11-21 第⑦批面档化（B4 拍板 PanelFace 模式）：gallery 从未入组件表（ui-gallery 独立 exe 由 widgets 域拉起）到面档（faces.json order=11，居中橱窗 1180×900 12 卡）。bin 双形态共存（lib gallery_ui + bin 独立窗 --size/--style 深链保留）。gate=components.gallery.enabled 新键；投放意图仍由 widgets 宿主落位（本面只写意图）。真机视觉对比随验收批。"
+    },
+    {
+      "name": "convert-ui",
+      "label": "文档转换（Rust eframe 独立窗：拖入文档 → 按引擎矩阵选目标格式 → 逐文件转换，原件不动、产物落在旁边）",
+      "exe": "文档转换.exe",
+      "desired": "on-demand",
+      "tier": "extension",
+      "type": "panel",
+      "stopFlag": "convert-ui-stopped.flag",
+      "power": {
+        "onSuspend": "freeze",
+        "onResume": "probe-and-reinit",
+        "keepAwake": false
+      },
+      "_note": "2026-12-07 新建（非换源）：格式转换族此前只有资源管理器右键（C# shell-convert）与引擎进程（格式转换引擎.exe），没有用户主动打开的窗口。本面板只消费引擎的 capabilities/run 契约（不链接 convert-lite），格式表与产物落点都不另造一套。不设 gate：它不常驻、不抢资源——开窗即用、关窗即退，on-demand 下 core 不拉不护。"
+    }
+  ]
+}

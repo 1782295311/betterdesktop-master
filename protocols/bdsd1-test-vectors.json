@@ -1,0 +1,640 @@
+{
+  "$comment": "BDSD1 数据面协议共享向量 —— 实现（Rust 渲染器）与发送端（C#/测试工具）共同验收的唯一契约来源。改协议必须先改这里。",
+  "magic": "BDSD1|",
+  "pipeName": "\\\\.\\pipe\\BetterDesktop.SurfaceData",
+  "maxMessageBytes": 1048576,
+  "invalidReasons": ["empty", "too-large", "invalid-utf8", "bad-magic", "empty-verb"],
+  "errorCodes": ["unknown-verb", "bad-payload", "payload-too-large", "internal-error"],
+  "contourNote": "surface.set 的每个面必须带全套轮廓参数：rect(cx,cy,w,h 归一化) + corner(像素) + flare(相对生效圆角的比例) + shape + roof。contour_of 的另一入参 flare_top 故意不在线上：它等于面板顶边 (cy - h/2) * 窗口高，由渲染器从 rect 派生，送进来会在 resize/DPI 变化后过期。",
+  "framingNote": "一帧消息 = MAGIC + 动词 + '|' + 载荷 + 换行，换行是帧界，因此载荷里不能出现裸换行。按行格式化的多行 JSON 必须先解析再紧凑重排（或序列化时去掉空白）才能上线；否则第一行之后每条都因缺少 magic 被判 bad-magic（2026-11-02 验收实录）。",
+  "ownershipNote": "每条管道连接是一个 producer：surface.set 只替换本 producer 名下的面，scene.clear 与连接断开只撤本 producer 的面；跨 producer 同名整帧拒绝（error=surface-conflict，已有主人与仓库都不动）；所有 producer 合计超过 16 面时整帧拒绝（error=too-many-surfaces）。",
+  "eventNote": "事件是**下行**帧（渲染器 → 生产端），分帧与上行完全同形：一帧 = MAGIC + 动词 + '|' + 载荷 + 换行，动词固定前缀 event.。载荷只带身份与位置：surface（面名）+ x/y（归一化，y 从屏幕顶量，与 rect 同一套数）+ px/py（物理像素），hover 另带 inside，click 不带；命中条目卡另带 row，命中功能件另带 key（见 rowNote / controlKeyNote）。生产端**不能**上行事件帧；它用 events.set 声明要哪些种类——全量替换本连接的兴趣（与 surface.set 同口径），空数组 = 全都不要，未订阅的连接一条也不会收到（这条是背压的前提：不订阅就不许往它写）。归属按 ownershipNote：事件只发给拥有该面名的那个 producer，皮肤自带的面没有主人 ⇒ 就地丢弃。",
+  "controlKeyNote": "content.controls 是面板**功能行**上的家具（头部按钮 / 搜索条 / 筛选 chip / 页脚动作），数组顺序 = 原界面每一行的添加顺序，渲染器不重排。枚内 key 由生产端自己钉（如 filter:image / pause / action:copy），渲染器从不解释它，只在命中时**原样**放进事件帧的 key 键。与 row 同一条纪律：点在面底、卡片或缝上 ⇒ 不出现这个键；空 key = 这一枚不可点（页脚「共 N 条」那一档），不可点的家具既不排位也不命中——画不出来的东西更不许被点着。",
+  "actionsNote": "content.actions 是岛的展开态那一行的动作 chip（原件 = IslandWindow.cs 的 _actions 那排 Border），数组顺序 = 原件从左到右的添加顺序，渲染器不重排。枚内 key = 生产端 ActivityAction.Id（如 media.Pause / prev / paste.cancel），与 controls 同一条纪律：渲染器从不解释它，只在命中时**原样**放进事件帧的 key 键。这一格从前是纯字符串数组（只有标签），标签会随语言与状态变（「暂停」↔「播放」）、下标会随条目位移，两个都不能让点击查回自己的表 ⇒ 换成对象。空 key = 这一枚不可点，本侧留 null 不上线（送 \"\" 会编出与渲染器不同的字节）；空 text 的一枚渲染器不排位也不画——量不出宽度就没有像素，画一个点不动的按钮比不画更糟。命中 chip 只发 key、不发 row（它与条目卡共用一个命中区，行号会把点击安到错的条目上）。",
+  "cardNote": "content.cards 是复刻档的列表行（一张卡 = 原界面那一行）。与 rows 同时在场时两者**共存**：行在上、卡在下（菜单栏那些弹出面就是一个 StackPanel 序列，小节标题与键值行坐在列表之上），rows 不是第二套列表、卡也不是行的替代品。卡与功能件同一条纪律：只送内容与身份，一个位置量都不送 —— 卡高、折点、徽标宽度全要量字，那份几何归渲染器。text 是预览原文（含硬换行），折几行、折在哪、要不要省略号都不由生产端算。index 是 0 基序号徽标，显示时加一。badges 顺序 = 原界面往那一行里添加的顺序（敏感、分类、大小、来源、次数、收藏、表情包、图、表、标签），tone 是观感档、plain 为缺省档不上线。行号口径：rows 与 cards 共用同一个 row 空间、先所有行再所有卡，所以 row 恒是「画出来的第几条」，不是「送出来的第几个」。",
+  "rowNote": "content.rows 是**纯文字行标签**（字符串数组，自上而下，排在条目卡之上）。渲染器按自己那一帧的面板几何排版它们，画得下的才画；行级命中与绘制共用同一个排版函数，所以 `row` 这个键的含义是'第几条**画出来了**'（先 rows 再 cards）——面内标题区、面板外、以及被容量截掉没画出来的行，都**不带 row 键**（与 inside 同一条纪律：缺键 ≠ 值为 0，不许用缺省值冒充一个行号）。行号从 0 量。生产端拿行号去对**自己发布这一帧时**的合并序（rows 在前、cards 在后）；resize 会让画得下的条数变化，那时旧行号可能落到没画的条上 ⇒ 那一帧同样不带 row。",
+  "subscriptionVerb": "events.set",
+  "eventVerbPrefix": "event.",
+  "eventKinds": ["click", "hover", "key"],
+  "inputVerb": "input.set",
+  "settingsVerb": "settings.set",
+  "settingsRequestVerb": "settings.request",
+  "inputNote": "键盘的目标只能由生产端说：全局钩子看到的是一颗键而不是屏幕上的一个点，渲染器无从知道'这一键该给谁'。input.set 就是那句声明——全量替换**本连接**的键盘目标（与 surface.set / events.set 同口径）。载荷恒带 surface 键：字符串 = 要吃键的面名，null = 释放（没有面吃键）；空串不是'没目标'的替身（面名恒不许为空，与 bad-surface 同一条）。目标还必须是**本连接当前拥有且画着**的面，否则整帧拒（bad-payload）——不许拿声明去夺别人的面，也不许声明一张已经不在屏幕上的面。键盘目标是**全局唯一**的：一块键盘只有一个吃键者，后到的声明直接顶掉前一个，被顶掉的那一侧不会收到拒绝，它只是再也收不到键。钩子只在'有目标 + 目标主人订阅了 key + 那条出口还在'三件事同时成立时才吃键，任何一件不成立 ⇒ 逐键放行；回包不报这个读数，因为它是随后才成立的状态（订阅可能晚于声明到达）。理由不是洁癖：吃了键却没人收 = 主人打进面板的字凭空消失，而他在别的程序里也敲不进去了。",
+  "editKeyNote": "editKeys 是 event.key 里 edit 键的取值表（小写，与 eventKinds 同一套字面量口径）：渲染器内部那个枚举的线上名字，两侧不许各自翻译。",
+  "editKeys": ["backspace", "delete", "enter", "escape", "tab", "left", "right", "up", "down", "home", "end"],
+  "framingCases": [
+    {
+      "name": "ping-with-empty-payload",
+      "input": "BDSD1|ping|\n",
+      "expect": { "kind": "ok", "verb": "ping", "payload": "" }
+    },
+    {
+      "name": "ping-without-trailing-bar",
+      "input": "BDSD1|ping\n",
+      "expect": { "kind": "ok", "verb": "ping", "payload": "" }
+    },
+    {
+      "name": "ping-without-terminator",
+      "input": "BDSD1|ping|",
+      "expect": { "kind": "ok", "verb": "ping", "payload": "" }
+    },
+    {
+      "name": "surface-set-json",
+      "input": "BDSD1|surface.set|{\"surfaces\":[]}\n",
+      "expect": { "kind": "ok", "verb": "surface.set", "payload": "{\"surfaces\":[]}" }
+    },
+    {
+      "name": "payload-may-contain-pipes",
+      "input": "BDSD1|surface.set|{\"name\":\"title|subtitle\"}\n",
+      "expect": { "kind": "ok", "verb": "surface.set", "payload": "{\"name\":\"title|subtitle\"}" }
+    },
+    {
+      "name": "crlf-is-stripped",
+      "input": "BDSD1|scene.clear|\r\n",
+      "expect": { "kind": "ok", "verb": "scene.clear", "payload": "" }
+    },
+    {
+      "name": "tail-spaces-preserved",
+      "input": "BDSD1|surface.set|{} \n",
+      "expect": { "kind": "ok", "verb": "surface.set", "payload": "{} " }
+    },
+    {
+      "name": "empty-line",
+      "input": "\n",
+      "expect": { "kind": "invalid", "reason": "empty" }
+    },
+    {
+      "name": "empty-input",
+      "input": "",
+      "expect": { "kind": "invalid", "reason": "empty" }
+    },
+    {
+      "name": "bad-magic",
+      "input": "BDSD2|ping|\n",
+      "expect": { "kind": "invalid", "reason": "bad-magic" }
+    },
+    {
+      "name": "missing-magic",
+      "input": "ping|\n",
+      "expect": { "kind": "invalid", "reason": "bad-magic" }
+    },
+    {
+      "name": "empty-verb",
+      "input": "BDSD1||payload\n",
+      "expect": { "kind": "invalid", "reason": "empty-verb" }
+    },
+    {
+      "name": "oversize",
+      "generate": "oversize",
+      "expect": { "kind": "invalid", "reason": "too-large" }
+    },
+    {
+      "name": "invalid-utf8",
+      "generate": "invalid-utf8",
+      "expect": { "kind": "invalid", "reason": "invalid-utf8" }
+    }
+  ],
+  "sceneCases": [
+    {
+      "name": "one-surface-full-contour",
+      "payload": {
+        "surfaces": [
+          {
+            "name": "island",
+            "rect": { "cx": 0.5, "cy": 0.06, "w": 0.26, "h": 0.05 },
+            "corner": 16.0,
+            "flare": 1.4,
+            "shape": "rect",
+            "roof": { "tab": 0.19, "split": 0.34, "run": 0.22 }
+          }
+        ]
+      },
+      "expect": { "ok": true, "surfaces": 1, "sceneVersion": 1 }
+    },
+    {
+      "name": "folder-shape-with-roof",
+      "payload": {
+        "surfaces": [
+          {
+            "name": "folder",
+            "rect": { "cx": 0.2, "cy": 0.3, "w": 0.18, "h": 0.12 },
+            "corner": 10.0,
+            "shape": "folder",
+            "roof": { "tab": 0.24, "split": 0.4, "run": 0.18 }
+          }
+        ]
+      },
+      "expect": { "ok": true, "surfaces": 1, "sceneVersion": 1 }
+    },
+    {
+      "name": "content-round-trip",
+      "payload": {
+        "surfaces": [
+          {
+            "name": "island",
+            "rect": { "cx": 0.5, "cy": 0.06, "w": 0.26, "h": 0.05 },
+            "corner": 16.0,
+            "flare": 1.4,
+            "content": {
+              "title": "按序粘贴",
+              "subtitle": "3 / 8",
+              "glyph": "clipboard",
+              "progress": 0.42,
+              "indeterminate": false,
+              "failed": false,
+              "actions": [{"key":"paste.cancel","text":"取消"}],
+              "rows": ["ConvertPdf.cs", "会议纪要 10-24"],
+              "automation_name": "按序粘贴，3 / 8",
+              "image_path": null
+            }
+          }
+        ]
+      },
+      "expect": { "ok": true, "surfaces": 1, "sceneVersion": 1 }
+    },
+    {
+      "name": "controls-round-trip",
+      "payload": {
+        "surfaces": [
+          {
+            "name": "clipboard",
+            "rect": { "cx": 0.85, "cy": 0.35, "w": 0.1640625, "h": 0.4444444 },
+            "corner": 10.0,
+            "content": {
+              "title": "剪贴板历史",
+              "controls": [
+                { "slot": "header", "side": "right", "key": "pause", "glyph": "\uE769" },
+                { "slot": "header", "side": "right", "key": "close", "glyph": "\uE711" },
+                { "slot": "search", "side": "left", "key": "search", "text": "abc", "placeholder": "搜索历史…", "caret": 1 },
+                { "slot": "filters", "side": "left", "key": "filter:all", "text": "全部", "active": true },
+                { "slot": "filters", "side": "left", "key": "filter:image", "text": "图片" },
+                { "slot": "footer", "side": "left", "text": "共 539 条" },
+                { "slot": "footer", "side": "right", "key": "action:copy", "text": "复制", "glyph": "\uE8C8", "disabled": true }
+              ]
+            }
+          }
+        ]
+      },
+      "expect": { "ok": true, "surfaces": 1, "sceneVersion": 1 }
+    },
+    {
+      "name": "cards-round-trip",
+      "payload": {
+        "surfaces": [
+          {
+            "name": "clipboard",
+            "rect": { "cx": 0.85, "cy": 0.35, "w": 0.1640625, "h": 0.4444444 },
+            "corner": 10.0,
+            "content": {
+              "title": "剪贴板历史",
+              "cards": [
+                { "text": "会议要点\n第二行的折行归渲染器", "kind": "text", "index": 0, "pinned": true, "selected": true, "badges": [ { "text": "敏感", "tone": "danger" }, { "text": "已收藏", "icon": "\uE718" } ], "time": "3 天前" },
+                { "text": "fn main() {  }", "kind": "code", "index": 1, "badges": [ { "text": "代码", "tone": "accent" }, { "text": "Rust", "tone": "control" } ], "time": "刚刚" },
+                { "text": "1920 × 1080", "kind": "image" },
+                { "text": "C:\\Users\\17822\\Desktop\\会议纪要 10-24.docx", "kind": "files", "badges": [ { "text": "表格", "tone": "warning" } ] }
+              ]
+            }
+          }
+        ]
+      },
+      "expect": { "ok": true, "surfaces": 1, "sceneVersion": 1 }
+    },
+    {
+      "name": "content-active-row-and-toast",
+      "payload": {
+        "surfaces": [
+          {
+            "name": "clipboard",
+            "rect": { "cx": 0.85, "cy": 0.35, "w": 0.1640625, "h": 0.4444444 },
+            "corner": 10.0,
+            "content": {
+              "title": "剪贴板历史",
+              "cards": [ { "text": "会议要点\n第二行", "kind": "text", "index": 0, "time": "刚刚" } ],
+              "active_row": 0,
+              "toast": { "text": "已复制到剪贴板", "tone": "success" }
+            }
+          }
+        ]
+      },
+      "expect": { "ok": true, "surfaces": 1, "sceneVersion": 1 }
+    },
+    {
+      "name": "toast-danger-tone-round-trips",
+      "payload": {
+        "surfaces": [
+          {
+            "name": "clipboard",
+            "rect": { "cx": 0.85, "cy": 0.35, "w": 0.1640625, "h": 0.4444444 },
+            "corner": 10.0,
+            "content": {
+              "title": "剪贴板历史",
+              "cards": [ { "text": "fn main() {}", "kind": "code", "index": 1 } ],
+              "toast": { "text": "复制失败", "tone": "danger" }
+            }
+          }
+        ]
+      },
+      "expect": { "ok": true, "surfaces": 1, "sceneVersion": 1 }
+    },
+    {
+      "name": "preset-night-round-trips",
+      "payload": {
+        "surfaces": [
+          {
+            "name": "toast",
+            "rect": { "cx": 0.85, "cy": 0.9, "w": 0.15, "h": 0.06 },
+            "corner": 8.0,
+            "preset": "night"
+          }
+        ]
+      },
+      "expect": { "ok": true, "surfaces": 1, "sceneVersion": 1 }
+    },
+    {
+      "name": "empty-scene-is-a-no-op-on-a-fresh-store",
+      "payload": { "surfaces": [] },
+      "expect": { "ok": true, "surfaces": 0, "sceneVersion": 0 }
+    },
+    {
+      "name": "too-many-surfaces",
+      "payload": {
+        "surfaces": [
+          { "name": "s0", "rect": { "cx": 0.5, "cy": 0.1, "w": 0.2, "h": 0.05 }, "corner": 8 },
+          { "name": "s1", "rect": { "cx": 0.5, "cy": 0.1, "w": 0.2, "h": 0.05 }, "corner": 8 },
+          { "name": "s2", "rect": { "cx": 0.5, "cy": 0.1, "w": 0.2, "h": 0.05 }, "corner": 8 },
+          { "name": "s3", "rect": { "cx": 0.5, "cy": 0.1, "w": 0.2, "h": 0.05 }, "corner": 8 },
+          { "name": "s4", "rect": { "cx": 0.5, "cy": 0.1, "w": 0.2, "h": 0.05 }, "corner": 8 },
+          { "name": "s5", "rect": { "cx": 0.5, "cy": 0.1, "w": 0.2, "h": 0.05 }, "corner": 8 },
+          { "name": "s6", "rect": { "cx": 0.5, "cy": 0.1, "w": 0.2, "h": 0.05 }, "corner": 8 },
+          { "name": "s7", "rect": { "cx": 0.5, "cy": 0.1, "w": 0.2, "h": 0.05 }, "corner": 8 },
+          { "name": "s8", "rect": { "cx": 0.5, "cy": 0.1, "w": 0.2, "h": 0.05 }, "corner": 8 },
+          { "name": "s9", "rect": { "cx": 0.5, "cy": 0.1, "w": 0.2, "h": 0.05 }, "corner": 8 },
+          { "name": "s10", "rect": { "cx": 0.5, "cy": 0.1, "w": 0.2, "h": 0.05 }, "corner": 8 },
+          { "name": "s11", "rect": { "cx": 0.5, "cy": 0.1, "w": 0.2, "h": 0.05 }, "corner": 8 },
+          { "name": "s12", "rect": { "cx": 0.5, "cy": 0.1, "w": 0.2, "h": 0.05 }, "corner": 8 },
+          { "name": "s13", "rect": { "cx": 0.5, "cy": 0.1, "w": 0.2, "h": 0.05 }, "corner": 8 },
+          { "name": "s14", "rect": { "cx": 0.5, "cy": 0.1, "w": 0.2, "h": 0.05 }, "corner": 8 },
+          { "name": "s15", "rect": { "cx": 0.5, "cy": 0.1, "w": 0.2, "h": 0.05 }, "corner": 8 },
+          { "name": "s16", "rect": { "cx": 0.5, "cy": 0.1, "w": 0.2, "h": 0.05 }, "corner": 8 }
+        ]
+      },
+      "expect": { "ok": false, "error": "too-many-surfaces" }
+    },
+    {
+      "name": "zero-width-is-not-drawable",
+      "payload": {
+        "surfaces": [
+          { "name": "island", "rect": { "cx": 0.5, "cy": 0.1, "w": 0, "h": 0.05 }, "corner": 8 }
+        ]
+      },
+      "expect": { "ok": false, "error": "bad-surface" }
+    },
+    {
+      "name": "duplicate-name",
+      "payload": {
+        "surfaces": [
+          { "name": "island", "rect": { "cx": 0.5, "cy": 0.1, "w": 0.2, "h": 0.05 }, "corner": 8 },
+          { "name": "island", "rect": { "cx": 0.4, "cy": 0.1, "w": 0.2, "h": 0.05 }, "corner": 8 }
+        ]
+      },
+      "expect": { "ok": false, "error": "bad-surface" }
+    },
+    {
+      "name": "cross-producer-name-conflict",
+      "prelude": {
+        "surfaces": [
+          { "name": "island", "rect": { "cx": 0.5, "cy": 0.06, "w": 0.26, "h": 0.05 }, "corner": 16.0 }
+        ]
+      },
+      "payload": {
+        "surfaces": [
+          { "name": "island", "rect": { "cx": 0.3, "cy": 0.06, "w": 0.2, "h": 0.05 }, "corner": 8.0 }
+        ]
+      },
+      "expect": { "ok": false, "error": "surface-conflict" }
+    },
+    {
+      "name": "missing-corner-is-a-payload-error",
+      "payload": {
+        "surfaces": [
+          { "name": "island", "rect": { "cx": 0.5, "cy": 0.1, "w": 0.2, "h": 0.05 } }
+        ]
+      },
+      "expect": { "ok": false, "error": "bad-payload" }
+    },
+    {
+      "name": "malformed-json",
+      "raw": "{\"surfaces\": [}",
+      "expect": { "ok": false, "error": "bad-payload" }
+    },
+    {
+      "name": "empty-payload",
+      "raw": "",
+      "expect": { "ok": false, "error": "bad-payload" }
+    }
+  ],
+  "subscriptionCases": [
+    {
+      "name": "both-kinds-in-any-order",
+      "payload": { "events": ["hover", "click"] },
+      "expect": { "ok": true, "events": ["click", "hover"] }
+    },
+    {
+      "name": "click-only",
+      "payload": { "events": ["click"] },
+      "expect": { "ok": true, "events": ["click"] }
+    },
+    {
+      "name": "duplicates-collapse",
+      "payload": { "events": ["click", "click"] },
+      "expect": { "ok": true, "events": ["click"] }
+    },
+    {
+      "name": "unsubscribe-all",
+      "payload": { "events": [] },
+      "expect": { "ok": true, "events": [] }
+    },
+    {
+      "name": "unknown-kind-is-a-payload-error",
+      "payload": { "events": ["scroll"] },
+      "expect": { "ok": false, "error": "bad-payload" }
+    },
+    {
+      "name": "kinds-must-be-strings",
+      "payload": { "events": [1] },
+      "expect": { "ok": false, "error": "bad-payload" }
+    },
+    {
+      "name": "missing-events-key",
+      "raw": "{}",
+      "expect": { "ok": false, "error": "bad-payload" }
+    },
+    {
+      "name": "malformed-json",
+      "raw": "{\"events\": [",
+      "expect": { "ok": false, "error": "bad-payload" }
+    },
+    {
+      "name": "empty-payload",
+      "raw": "",
+      "expect": { "ok": false, "error": "bad-payload" }
+    }
+  ],
+  "eventCases": [
+    {
+      "name": "click-on-island",
+      "frame": "BDSD1|event.click|{\"px\":1280,\"py\":135,\"surface\":\"island\",\"x\":0.5,\"y\":0.09375}\n",
+      "kind": "click",
+      "surface": "island",
+      "x": 0.5,
+      "y": 0.09375,
+      "px": 1280,
+      "py": 135
+    },
+    {
+      "name": "hover-enter-island",
+      "frame": "BDSD1|event.hover|{\"inside\":true,\"px\":1280,\"py\":135,\"surface\":\"island\",\"x\":0.5,\"y\":0.09375}\n",
+      "kind": "hover",
+      "surface": "island",
+      "inside": true,
+      "x": 0.5,
+      "y": 0.09375,
+      "px": 1280,
+      "py": 135
+    },
+    {
+      "name": "hover-leave-island",
+      "frame": "BDSD1|event.hover|{\"inside\":false,\"px\":100,\"py\":90,\"surface\":\"island\",\"x\":0.0390625,\"y\":0.0625}\n",
+      "kind": "hover",
+      "surface": "island",
+      "inside": false,
+      "x": 0.0390625,
+      "y": 0.0625,
+      "px": 100,
+      "py": 90
+    },
+    {
+      "name": "click-on-clipboard-panel",
+      "frame": "BDSD1|event.click|{\"px\":420,\"py\":720,\"surface\":\"clipboard-panel\",\"x\":0.1640625,\"y\":0.5}\n",
+      "kind": "click",
+      "surface": "clipboard-panel",
+      "x": 0.1640625,
+      "y": 0.5,
+      "px": 420,
+      "py": 720
+    },
+    {
+      "name": "click-on-row-clipboard-list",
+      "frame": "BDSD1|event.click|{\"px\":640,\"py\":720,\"row\":1,\"surface\":\"clipboard-list\",\"x\":0.25,\"y\":0.5}\n",
+      "kind": "click",
+      "surface": "clipboard-list",
+      "row": 1,
+      "x": 0.25,
+      "y": 0.5,
+      "px": 640,
+      "py": 720
+    },
+    {
+      "name": "hover-enter-row-clipboard-list",
+      "frame": "BDSD1|event.hover|{\"inside\":true,\"px\":640,\"py\":720,\"row\":0,\"surface\":\"clipboard-list\",\"x\":0.25,\"y\":0.5}\n",
+      "kind": "hover",
+      "surface": "clipboard-list",
+      "inside": true,
+      "row": 0,
+      "x": 0.25,
+      "y": 0.5,
+      "px": 640,
+      "py": 720
+    },
+    {
+      "name": "click-on-filter-chip",
+      "frame": "BDSD1|event.click|{\"key\":\"filter:image\",\"px\":945,\"py\":405,\"surface\":\"clipboard\",\"x\":0.369140625,\"y\":0.28125}\n",
+      "kind": "click",
+      "surface": "clipboard",
+      "key": "filter:image",
+      "x": 0.369140625,
+      "y": 0.28125,
+      "px": 945,
+      "py": 405
+    },
+    {
+      "name": "hover-on-pause-button",
+      "frame": "BDSD1|event.hover|{\"inside\":true,\"key\":\"pause\",\"px\":1335,\"py\":315,\"surface\":\"clipboard\",\"x\":0.521484375,\"y\":0.21875}\n",
+      "kind": "hover",
+      "surface": "clipboard",
+      "inside": true,
+      "key": "pause",
+      "x": 0.521484375,
+      "y": 0.21875,
+      "px": 1335,
+      "py": 315
+    },
+    {
+      "name": "non-ascii-surface-name-is-not-escaped",
+      "frame": "BDSD1|event.click|{\"px\":1280,\"py\":360,\"surface\":\"按序粘贴\",\"x\":0.5,\"y\":0.25}\n",
+      "kind": "click",
+      "surface": "按序粘贴",
+      "x": 0.5,
+      "y": 0.25,
+      "px": 1280,
+      "py": 360
+    }
+  ],
+  "keyNote": "event.key 来自全局键盘钩子，载荷里没有指针：x/y/px/py/inside 一个都不上线。text 与 edit 走『没有就不出现』那条纪律（Codes 档两个键都不在），四个修饰布尔与 injected 恒在——它们是快照不是身份。用例因此与 eventCases 分列：那两个消费循环无条件读指针四元组。alt 与 win 在每一帧都是 false，不是漏了正控：钩子的第 2 条规则是『Alt/Win 参与的组合一律放行、不进面』（吃下 Alt+Tab、Win+E 等于弄坏主人的桌面快捷键），放行那一支根本不调用投递口 ⇒ 线上永远产不出 alt:true。所以这里不给 win:true 的用例——给了就成了编码器造不出的假字节；那条规则的正控在渲染器自己的 decide 用例里。",
+  "keyCases": [
+    {
+      "name": "key-char-quick-launch",
+      "frame": "BDSD1|event.key|{\"alt\":false,\"ctrl\":false,\"injected\":false,\"shift\":false,\"surface\":\"quick-launch\",\"text\":\"a\",\"vk\":65,\"win\":false}\n",
+      "kind": "key",
+      "surface": "quick-launch",
+      "text": "a",
+      "vk": 65
+    },
+    {
+      "name": "key-edit-backspace-rename",
+      "frame": "BDSD1|event.key|{\"alt\":false,\"ctrl\":false,\"edit\":\"backspace\",\"injected\":false,\"shift\":false,\"surface\":\"clipboard-rename\",\"vk\":8,\"win\":false}\n",
+      "kind": "key",
+      "surface": "clipboard-rename",
+      "edit": "backspace",
+      "vk": 8
+    },
+    {
+      "name": "key-shortcut-ctrl-l-search",
+      "frame": "BDSD1|event.key|{\"alt\":false,\"ctrl\":true,\"injected\":false,\"shift\":false,\"surface\":\"settings-search\",\"vk\":76,\"win\":false}\n",
+      "kind": "key",
+      "surface": "settings-search",
+      "ctrl": true,
+      "vk": 76
+    },
+    {
+      "name": "key-shifted-question-injected",
+      "frame": "BDSD1|event.key|{\"alt\":false,\"ctrl\":false,\"injected\":true,\"shift\":true,\"surface\":\"note-editor\",\"text\":\"?\",\"vk\":191,\"win\":false}\n",
+      "kind": "key",
+      "surface": "note-editor",
+      "text": "?",
+      "shift": true,
+      "injected": true,
+      "vk": 191
+    }
+  ],
+  "keyNodeNote": "P4（节点级交互状态）给 event.key 加了两个**加法式**键：node = 这颗键所属的节点（焦点节点的前序下标，ui::tree 的 NodeId 编号，几何与编号的单一真相），consumer = 沿父链冒泡后接住它的节点（路由结果；链上没人接得住 ⇒ 缺键，缺键 ≠ 0，与 row/inside 同一条纪律）。渲染侧没登记节点路由的帧两个键都不带 ⇒ keyCases 的既有字节一位不动；不认识这两个键的旧消费者按原样解析同一帧（改协议只加字段，不改既有字段的含义与顺序语义）。键序仍走字母序槽位：consumer 落在 alt 与 ctrl 之间、node 落在 injected 与 shift 之间（整帧字面量钉在 keyNodeCases）。",
+  "keyNodeCases": [
+    {
+      "name": "key-carries-node-and-consumer",
+      "frame": "BDSD1|event.key|{\"alt\":false,\"consumer\":1,\"ctrl\":false,\"injected\":false,\"node\":3,\"shift\":false,\"surface\":\"note-editor\",\"text\":\"a\",\"vk\":65,\"win\":false}\n",
+      "kind": "key",
+      "surface": "note-editor",
+      "text": "a",
+      "vk": 65,
+      "node": 3,
+      "consumer": 1
+    },
+    {
+      "name": "key-carries-node-without-consumer",
+      "frame": "BDSD1|event.key|{\"alt\":false,\"ctrl\":false,\"injected\":false,\"node\":4,\"shift\":false,\"surface\":\"note-editor\",\"text\":\"a\",\"vk\":65,\"win\":false}\n",
+      "kind": "key",
+      "surface": "note-editor",
+      "text": "a",
+      "vk": 65,
+      "node": 4
+    }
+  ],
+  "inputNote2": "inputCases 钉的是 input.set 的**载荷形状**（上行帧字面量 + 解析结果）。两条纪律：surface 键恒在（null 才是'没目标'，缺键是写错了）；空串不是缺省值的替身。'目标必须属于本连接'那一条要靠场景状态才测得出，留在渲染器自己的用例里，不塞进这份两侧共读的向量。",
+  "inputCases": [
+    {
+      "name": "focus-rename-box",
+      "frame": "BDSD1|input.set|{\"surface\":\"clipboard-rename\"}\n",
+      "surface": "clipboard-rename"
+    },
+    {
+      "name": "release-focus",
+      "frame": "BDSD1|input.set|{\"surface\":null}\n",
+      "surface": null
+    },
+    {
+      "name": "missing-surface-key",
+      "frame": "BDSD1|input.set|{}\n",
+      "reject": "bad-payload"
+    },
+    {
+      "name": "empty-name-is-not-release",
+      "frame": "BDSD1|input.set|{\"surface\":\"\"}\n",
+      "reject": "bad-payload"
+    },
+    {
+      "name": "surface-must-be-string-or-null",
+      "frame": "BDSD1|input.set|{\"surface\":7}\n",
+      "reject": "bad-payload"
+    },
+    {
+      "name": "bare-verb-has-no-payload",
+      "frame": "BDSD1|input.set\n",
+      "reject": "bad-payload"
+    }
+  ],
+  "settingsNote": "settings.set 是**应答侧**动词（与 surface.set 同档，不是 event. 前缀的下行帧）：core 在设置真值变化时推**当前全量区段**（全量推法，不是 diff，增量档 P2+ 不预建）。载荷恒带 sections 键：空数组 [] = 合法清空，缺 sections 键 = 写错（bad-payload）；每区段 { label, rows }，rows 里控件四档 kind ∈ { toggle, text, button, divider }——**kind 词表权威在渲染器**，未登记的 kind 整帧拒（bad-payload，同 inputCases / subscriptionCases 的未知档坏载荷纪律）；键名即语义（auto_start / theme / …），渲染器只画不判，几何/视觉/状态全按载荷值、对键名零业务逻辑（单一真相在 core，见 spec §2）。",
+  "settingsCases": [
+    {
+      "name": "full-sections",
+      "frame": "BDSD1|settings.set|{\"sections\":[{\"label\":\"外观\",\"rows\":[{\"enabled\":true,\"key\":\"auto_start\",\"kind\":\"toggle\",\"on\":true,\"text\":\"开机自启\"},{\"align\":\"end\",\"key\":\"theme\",\"kind\":\"text\",\"text\":\"夜档\"},{\"enabled\":true,\"key\":\"apply\",\"kind\":\"button\",\"text\":\"应用\"},{\"kind\":\"divider\",\"pad\":8}]}]}\n",
+      "sections": [
+        {
+          "label": "外观",
+          "rows": [
+            { "kind": "toggle", "key": "auto_start", "text": "开机自启", "on": true, "enabled": true },
+            { "kind": "text", "key": "theme", "text": "夜档", "align": "end" },
+            { "kind": "button", "key": "apply", "text": "应用", "enabled": true },
+            { "kind": "divider", "pad": 8 }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "empty-sections-is-legal",
+      "frame": "BDSD1|settings.set|{\"sections\":[]}\n",
+      "sections": []
+    },
+    {
+      "name": "unknown-kind-is-a-payload-error",
+      "frame": "BDSD1|settings.set|{\"sections\":[{\"label\":\"外观\",\"rows\":[{\"key\":\"opacity\",\"kind\":\"slider\",\"value\":0.5}]}]}\n",
+      "reject": "bad-payload"
+    }
+  ],
+  "requestNote": "settings.request 是**消费侧（渲染器）→ 生产侧（core/C#）**的点名回写请求（第五刀预解耦，新动词，不复用 event.key——event.key 是物理层'按了哪颗键'，settings.request 是语义层'要把哪个设置改成什么值'，两档内容硬塞一个动词 = 给线上不存在的语义编载荷，#61 同一条纪律）。载荷 { section, key, value, source_node }：section/key = 哪条设置（键名即语义，单一真相在 core，渲染器只画不判），value = 要写回的真值（**缺 value 键 = 坏帧**，向量 requestCases 负控），source_node = 发起节点的前序下标（生产侧回执拿它对账'哪枚按钮发的'；越界 = 语义层错，渲染侧对账用，载荷层只验形状）。**应答语义 = 不承诺**：没有 request.ack 动词，生产侧可以不接（未实现 = 静默丢弃 + 留痕，unknown-verb 门同型，渲染器不报死）；收敛靠下一帧 settings.set 全量推（core 应用真值 ⇒ 全量区段推回 ⇒ UI 在 settings.set 那帧收敛，不落在 request 的假想回包上）。",
+  "requestCases": [
+    {
+      "name": "request-legal-writeback",
+      "frame": "BDSD1|settings.request|{\"section\":\"外观\",\"key\":\"theme\",\"value\":\"雾\",\"source_node\":17}\n",
+      "section": "外观",
+      "key": "theme",
+      "value": "雾",
+      "source_node": 17
+    },
+    {
+      "name": "request-missing-value-key",
+      "frame": "BDSD1|settings.request|{\"section\":\"外观\",\"key\":\"theme\",\"source_node\":17}\n",
+      "reject": "bad-payload"
+    },
+    {
+      "name": "request-source-node-out-of-range",
+      "frame": "BDSD1|settings.request|{\"section\":\"外观\",\"key\":\"theme\",\"value\":\"雾\",\"source_node\":999999}\n",
+      "section": "外观",
+      "key": "theme",
+      "value": "雾",
+      "source_node": 999999,
+      "note": "source_node 越界 = 语义层错（渲染侧对账用，指没指到真节点）；载荷层只验形状——source_node 是整数即过，越界不判 bad-payload（同 requestNote 那条登记口径）"
+    }
+  ],
+  "replyCases": [
+    {
+      "name": "unknown",
+      "payload": "",
+      "messageHasNewline": false
+    },
+    {
+      "name": "bad\nverb",
+      "payload": "",
+      "messageHasNewline": true
+    }
+  ]
+}
