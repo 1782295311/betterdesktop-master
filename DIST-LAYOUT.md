@@ -26,7 +26,7 @@
 | `manifest.json` `required-files.json` `version.json` `cordis.yml` `install-*.ps1` `BetterDesktop.ico` | 安装根同名文件 | 与当前模块载荷逐字节一致 |
 | `i18n/` | 安装根的 `cs/ de/ es/ …` | 本仓自定的归拢（v4 不打散）；不参与取件 |
 | `schemes/` `tools/` | v4 无同名目录 | **在制**（2026-11-14 场景/单元、2026-11-25 unity-editor-rs），别动 |
-| `_legacy/packages/` | v4 无 `packages/` | v1.4.0 的 .NET 产物（177 文件 206 MB）。确认不要可直接 `git rm -r _legacy` |
+| ~~`_legacy/packages/`~~ | v4 无 `packages/` | v1.4.0 的 .NET 产物（177 文件 206 MB）。2026-12-08 已 `git rm`，需要时从历史取 |
 | `verify-fetch-tree.ps1` | — | 本仓自检，见下 |
 
 ## 2026-12-07 这次同步
@@ -35,7 +35,7 @@
 - `manifest.json` 由 12 条改 13 条（6 exe + 7 资产），`size/sha256` 按**将要提交的 blob** 重算——字表是 74,960 / 27,916 B（LF），不是 Windows 工作区的 93,672 / 35,094 B。
 - `required-files.json` / `version.json` / `cordis.yml` / `install-betterdesktop.ps1` / `uninstall-betterdesktop.ps1` 从载荷刷新（此前是 2026-10-09 的副本）。
 - 删 `capabilities.json`、`desktop.yml`：v4 已无任何 C#/Rust 代码读它们（`verify-capabilities.ps1` 也已删除），留着只会误导取件源。
-- 镜像目录改名到 v4 路径：`core/`→`主程序/内核/core/`，`engine/`→`插件功能/灵动岛/engine/`，`engine-index/`→`插件功能/索引引擎/engine-index/`，`native/convert-*`→`插件功能/格式转换/`，`shared/hotkey-spec`→`插件功能/热键/hotkey-spec`，`installer/`→`主程序/宿主/installer/`。`packages/` 收进 `_legacy/`。
+- 镜像目录改名到 v4 路径：`core/`→`主程序/内核/core/`，`engine/`→`插件功能/灵动岛/engine/`，`engine-index/`→`插件功能/索引引擎/engine-index/`，`native/convert-*`→`插件功能/格式转换/`，`shared/hotkey-spec`→`插件功能/热键/hotkey-spec`，`installer/`→`主程序/宿主/installer/`。`packages/` 收进 `_legacy/`（次日 2026-12-08 直接删除）。
 
 ## 校验
 
@@ -56,7 +56,7 @@ pwsh -NoProfile -File .\verify-fetch-tree.ps1
 
 ## 仍未同步（等拍板，不是漏做）
 
-- `_legacy/packages/`（206 MB）：内容是 v3 的包级产物，v4 已无 `packages/`。留着占检出体积，删了对取件没影响。
+- `_legacy/packages/` 已删除（2026-12-08，177 文件 206 MB）：内容是 v3 的包级产物，v4 已无 `packages/`。删的是检出体积，取件不受影响；文件仍在 `ea32845` 与更早的提交里可找回。
 - `scripts/`：是 v4 `build/scripts` 的旧副本（66 vs 96 个脚本），改名成 `build/scripts` 会让 `docs/` 里 100+ 处历史引用断链，所以先不动。
 - `schemes/`、`tools/` 属在制目录，结构与 v4 无关，等它们在 v4 落地后再对齐。
 - 本机 `github.com:443` 连不通（Connection was reset），这批改动**只能先落本地**，push 得换网络或用带 token 的通道。
